@@ -1,0 +1,7 @@
+Package: linux-image-arm64 linux-image-rt-arm64 linux-image-cloud-arm64 linux-headers-arm64 linux-headers-rt-arm64 linux-headers-cloud-arm64 linux-image-6.* linux-headers-6.* linux-image-7.* linux-headers-7.*
+Pin: release *
+Pin-Priority: -1
+
+Package: linux-image-next-sun60iw2 linux-headers-next-sun60iw2 linux-dtb-next-sun60iw2 linux-u-boot-next-*
+Pin: release *
+Pin-Priority: 1001

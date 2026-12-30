@@ -1,0 +1,215 @@
+name: Build A733 LibreELEC (All Boards)
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Target Board"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - bananapi-m8
+          - orangepi-4-pro
+          - radxa-a7a
+          - radxa-a7s
+      channel:
+        description: "Kodi / LibreELEC Channel"
+        required: true
+        default: "omega"
+        type: choice
+        options:
+          - omega
+          - piers
+      kernel_ref:
+        description: "Allwinner-A733-kernel branch (main = 6.18.y LTS, linux-7.4-wip = 7.4.y)"
+        required: true
+        default: "main"
+        type: choice
+        options:
+          - main
+          - linux-7.4-wip
+      tag_name:
+        description: "Release tag (auto-generated if empty)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish all boards to a single GitHub Release"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      boards: ${{ steps.set-matrix.outputs.boards }}
+    steps:
+      - id: set-matrix
+        run: |
+          if [ "${{ inputs.board || 'all' }}" = "all" ]; then
+            cat <<'JSON' | tr -d '\n' | awk '{print "boards="$0}' >> "$GITHUB_OUTPUT"
+          [
+            {"dir":"bananapi-m8","name":"Banana Pi BPI-M8","host":"bananapi-m8","user":"bananapi","dtb":"sun60i-a733-bananapi-m8.dtb","prefix":"LibreELEC-BananaPi-M8","env":"bananapiEnv.txt","relfile":"bananapi-release","motd":"10-bananapi-header","defconfig":"bananapi-m8_defconfig"},
+            {"dir":"orangepi-4-pro","name":"Orange Pi 4 Pro","host":"orangepi-4-pro","user":"orangepi","dtb":"sun60i-a733-orangepi-4-pro.dtb","prefix":"LibreELEC-OrangePi4Pro","env":"orangepiEnv.txt","relfile":"orangepi-release","motd":"10-orangepi-header","defconfig":"orangepi-4-pro_defconfig"},
+            {"dir":"radxa-a7a","name":"Radxa Cubie A7A","host":"radxa-cubie-a7a","user":"radxa","dtb":"sun60i-a733-cubie-a7a.dtb","prefix":"LibreELEC-Radxa-A7A","env":"radxaEnv.txt","relfile":"radxa-release","motd":"10-radxa-header","defconfig":"radxa-cubie-a7a_defconfig"},
+            {"dir":"radxa-a7s","name":"Radxa Cubie A7S","host":"radxa-cubie-a7s","user":"radxa","dtb":"sun60i-a733-cubie-a7s.dtb","prefix":"LibreELEC-Radxa-A7S","env":"radxaEnv.txt","relfile":"radxa-release","motd":"10-radxa-header","defconfig":"radxa-cubie-a7s_defconfig"}
+          ]
+          JSON
+          else
+            case "${{ inputs.board }}" in
+              bananapi-m8)
+                echo 'boards=[{"dir":"bananapi-m8","name":"Banana Pi BPI-M8","host":"bananapi-m8","user":"bananapi","dtb":"sun60i-a733-bananapi-m8.dtb","prefix":"LibreELEC-BananaPi-M8","env":"bananapiEnv.txt","relfile":"bananapi-release","motd":"10-bananapi-header","defconfig":"bananapi-m8_defconfig"}]' >> "$GITHUB_OUTPUT" ;;
+              orangepi-4-pro)
+                echo 'boards=[{"dir":"orangepi-4-pro","name":"Orange Pi 4 Pro","host":"orangepi-4-pro","user":"orangepi","dtb":"sun60i-a733-orangepi-4-pro.dtb","prefix":"LibreELEC-OrangePi4Pro","env":"orangepiEnv.txt","relfile":"orangepi-release","motd":"10-orangepi-header","defconfig":"orangepi-4-pro_defconfig"}]' >> "$GITHUB_OUTPUT" ;;
+              radxa-a7a)
+                echo 'boards=[{"dir":"radxa-a7a","name":"Radxa Cubie A7A","host":"radxa-cubie-a7a","user":"radxa","dtb":"sun60i-a733-cubie-a7a.dtb","prefix":"LibreELEC-Radxa-A7A","env":"radxaEnv.txt","relfile":"radxa-release","motd":"10-radxa-header","defconfig":"radxa-cubie-a7a_defconfig"}]' >> "$GITHUB_OUTPUT" ;;
+              radxa-a7s)
+                echo 'boards=[{"dir":"radxa-a7s","name":"Radxa Cubie A7S","host":"radxa-cubie-a7s","user":"radxa","dtb":"sun60i-a733-cubie-a7s.dtb","prefix":"LibreELEC-Radxa-A7S","env":"radxaEnv.txt","relfile":"radxa-release","motd":"10-radxa-header","defconfig":"radxa-cubie-a7s_defconfig"}]' >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
+
+  build-libreelec:
+    needs: prepare
+    name: Build LibreELEC (${{ matrix.board.name }} - ${{ inputs.channel }} / ${{ inputs.kernel_ref }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        board: ${{ fromJson(needs.prepare.outputs.boards) }}
+    steps:
+      - name: Checkout a733-libreelec overlay
+        uses: actions/checkout@v4
+        with:
+          path: libreelec-overlay
+
+      - name: Checkout Allwinner-A733-kernel (${{ inputs.kernel_ref }})
+        uses: actions/checkout@v4
+        with:
+          repository: jonas5/Allwinner-A733-kernel
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel-src
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make gcc g++ gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex bc libssl-dev libncurses-dev libelf-dev \
+            debootstrap qemu-user-static binfmt-support u-boot-tools rsync cpio \
+            kmod parted dosfstools fdisk xz-utils curl wget zstd pigz python3 \
+            device-tree-compiler dialog lzop libyaml-dev pkg-config swig python3-dev
+
+      - name: Clone base harness & AIC8800D80 driver
+        working-directory: kernel-src
+        run: |
+          git clone --depth 1 https://github.com/orangepi-xunlong/orangepi-build.git orangepi-build
+          git clone --depth 1 https://github.com/shenmintao/aic8800d80.git aic8800d80
+
+      - name: Build U-Boot Mainline Framebuffer
+        working-directory: kernel-src
+        run: |
+          BL31_BIN="$(pwd)/boards/${{ matrix.board.dir }}/bootloader/mainline-uboot/bl31.bin"
+          test -f "$BL31_BIN"
+          cd u-boot-mainline-framebuffer
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- ${{ matrix.board.defconfig }}
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- BL31="$BL31_BIN" -j$(nproc)
+
+      - name: Build Base Debian Image (${{ inputs.kernel_ref }})
+        working-directory: kernel-src
+        run: |
+          git -C orangepi-build apply ../patch/orangepi-build.patch
+          rm -rf orangepi-build/external/patch/kernel/sun60iw2-next orangepi-build/external/patch/kernel/sun60iw2-next-bsp
+          mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next orangepi-build/external/patch/kernel/sun60iw2-next-bsp
+          cp -f boards/${{ matrix.board.dir }}/patches/kernel/*.patch orangepi-build/external/patch/kernel/sun60iw2-next/
+          cp -f boards/${{ matrix.board.dir }}/patches/bsp/*.patch orangepi-build/external/patch/kernel/sun60iw2-next-bsp/
+          mkdir -p orangepi-build/external/config/kernel
+          if [ "${{ inputs.kernel_ref }}" = "linux-7.4-wip" ]; then
+            cp -f a733-allwinner-kernel/config/a733_linux7.4_defconfig orangepi-build/external/config/kernel/linux-sun60iw2-next-a733.config
+          else
+            cp -f a733-allwinner-kernel/config/a733_linux6.18_defconfig orangepi-build/external/config/kernel/linux-sun60iw2-next-a733.config
+          fi
+
+          cd orangepi-build
+          sudo ./build.sh \
+            BOARD=orangepi4pro \
+            BRANCH=next \
+            EXIT_PATCHING_ERROR=yes \
+            DOWNLOAD_MIRROR=official \
+            REGIONAL_MIRROR=none \
+            GITHUB_MIRROR=github \
+            MAINLINE_MIRROR=google \
+            BUILD_OPT=image \
+            RELEASE=trixie \
+            BUILD_MINIMAL=yes \
+            BUILD_DESKTOP=no
+
+      - name: Apply Board & Kodi/LibreELEC Appliance Overlay
+        working-directory: kernel-src
+        env:
+          BOARD_DIR: ${{ matrix.board.dir }}
+          BOARD_NAME: ${{ matrix.board.name }}
+          BOARD_HOST: ${{ matrix.board.host }}
+          BOARD_USER: ${{ matrix.board.user }}
+          DTB_NAME: ${{ matrix.board.dtb }}
+          IMG_PREFIX: ${{ matrix.board.prefix }}-${{ inputs.channel }}
+          ENV_FILE: ${{ matrix.board.env }}
+          RELEASE_FILE: ${{ matrix.board.relfile }}
+          MOTD_FILE: ${{ matrix.board.motd }}
+          RELEASE: trixie
+          FLAVOUR: kodi-appliance
+        run: bash ./scripts/ci-customize-image.sh
+
+      - name: Upload board release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libreelec-${{ matrix.board.dir }}-${{ inputs.channel }}-${{ inputs.kernel_ref }}
+          if-no-files-found: error
+          path: |
+            kernel-src/*.img.xz
+            kernel-src/*.img.xz.sha256
+            kernel-src/*-modules.tar.xz
+            kernel-src/*-modules.tar.xz.sha256
+            kernel-src/linux-image-*.deb
+            kernel-src/linux-headers-*.deb
+
+  publish-release:
+    needs: build-libreelec
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all board artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Unified LibreELEC GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: A733 LibreELEC ${{ inputs.channel }} (${{ inputs.kernel_ref }} - All Boards)
+          tag_name: ${{ inputs.tag_name || format('a733-libreelec-{0}-{1}', inputs.channel, inputs.kernel_ref) }}
+          body: |
+            ## A733 LibreELEC (`${{ inputs.channel }}` / `${{ inputs.kernel_ref }}`) — Unified 4-Board Release
+
+            Single release matrix covering:
+            - **Banana Pi BPI-M8** (`bananapi-m8`, `cma=512M`, `1080p@60`, `loglevel=3`)
+            - **Orange Pi 4 Pro** (`orangepi-4-pro`)
+            - **Radxa Cubie A7A** (`radxa-a7a`)
+            - **Radxa Cubie A7S** (`radxa-a7s`, USB-C DisplayPort Alt Mode)
+
+            All images include `/etc/apt/preferences.d/99-no-debian-kernel.pref` to protect `/boot/uInitrd` from stock Debian kernel overrides, plus the latest `a733-config`.
+
+            > **Active Cooling Recommended:** Fit a heatsink and small fan for sustained 2K/4K playback (verified `-22°C` drop and full `1.794 / 2.002 GHz` clocks without thermal throttling).
+          files: release-assets/*

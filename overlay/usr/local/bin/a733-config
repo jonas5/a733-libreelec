@@ -1,10 +1,9 @@
 #!/bin/bash
 # ==============================================================================
-# Orange Pi 4 Pro Hardware Driver Configuration Tool (orangepi-config)
-# Classic ncurses / whiptail style interface for private driver compilation & distribution.
+# Allwinner A733 Universal Board Configuration Tool (a733-config)
+# Whiptail / ncurses interface matching sbc-onboarding layout.
 #
-# Supported Hardware: Orange Pi 4 Pro (Allwinner A733 / sun60iw2)
-# Supported Modules : aic8800 (Wi-Fi 6 / BT 5.4), powervr (Rogue BXM GPU / Vulkan), all
+# Supported Boards  : Orange Pi 4 Pro, Radxa Cubie A7A, Radxa Cubie A7S, Banana Pi BPI-M8
 # ==============================================================================
 set -e
 
@@ -219,6 +218,12 @@ detect_backend_url() {
         fi
     fi
 
+    # Check 10.10.10.103:8080 (development server backend)
+    if curl -s --connect-timeout 2 --max-time 3 http://10.10.10.103:8080/api/v1/health >/dev/null 2>&1; then
+        echo "http://10.10.10.103:8080"
+        return
+    fi
+
     # Check 127.0.0.1:8080 first (local backend if running)
     if curl -s --connect-timeout 2 --max-time 3 http://127.0.0.1:8080/api/v1/health >/dev/null 2>&1; then
         echo "http://127.0.0.1:8080"
@@ -371,6 +376,19 @@ run_module_workflow() {
             log_error "Backend returned HTTP $http_code: $err_msg"
         fi
         return 1
+    fi
+
+    local resp_status
+    resp_status=$(echo "$submit_resp" | jq -r '.status // empty' 2>/dev/null)
+    if [ "$resp_status" = "pending_release" ]; then
+        local pend_msg
+        pend_msg=$(echo "$submit_resp" | jq -r '.message // "waiting for source to compile release, usually happen once a day."' 2>/dev/null)
+        if [ "$interactive" = "1" ]; then
+            $UI_TOOL --title "Driver Release Pending" --msgbox "$pend_msg" 10 70
+        else
+            log_warn "$pend_msg"
+        fi
+        return 0
     fi
 
     local request_id
@@ -741,7 +759,7 @@ EOF_OFFLINE_README
         if [ "$interactive" != "1" ]; then
             log_info "Executing driver package installer ($install_script)..."
         fi
-        TARGET_KERNEL="$kernel" "$install_script" > "$install_log" 2>&1 && install_success=1 || install_success=0
+        TARGET_KERNEL="$kernel" SKIP_HW_VERIFY=1 "$install_script" > "$install_log" 2>&1 && install_success=1 || install_success=0
     else
         # Fallback installation logic
         if [ "$interactive" != "1" ]; then
@@ -764,7 +782,7 @@ EOF_OFFLINE_README
                 mkdir -p "$libdir" /usr/share/vulkan/icd.d
                 cp -f "${pkg_root}/userland/powervr/"*.so "$libdir/" 2>/dev/null || true
                 cp -f "${pkg_root}/userland/powervr/powervr_mesa_icd.json" /usr/share/vulkan/icd.d/ 2>/dev/null || true
-                command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null || true
+                if [ -z "$GPU_ROOT" ] && command -v ldconfig >/dev/null 2>&1; then ldconfig; fi 2>/dev/null || true
             fi
         } > "$install_log" 2>&1 && install_success=1 || install_success=0
     fi
@@ -887,10 +905,11 @@ get_diagnostics_report() {
         report+="   [-] PowerVR Rogue FW: /lib/firmware/powervr/ (Missing)\n"
     fi
 
-    if [ -f /usr/share/vulkan/icd.d/powervr_mesa_icd.json ]; then
-        report+="   [✓] Vulkan 1.2 ICD  : /usr/share/vulkan/icd.d/powervr_mesa_icd.json (Present)\n"
+    report+="   [*] Active GPU Stack : $(detect_active_gpu_profile)\n"
+    if [ -f ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json ]; then
+        report+="   [✓] Vulkan 1.2 ICD  : ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json (Present)\n"
     else
-        report+="   [-] Vulkan 1.2 ICD  : /usr/share/vulkan/icd.d/powervr_mesa_icd.json (Not registered)\n"
+        report+="   [-] Vulkan 1.2 ICD  : ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json (Not registered)\n"
     fi
     report+="\n"
 
@@ -914,6 +933,945 @@ get_diagnostics_report() {
 # ------------------------------------------------------------------------------
 # Interactive TUI Screens (Raspi-config Whiptail Style)
 # ------------------------------------------------------------------------------
+
+# ------------------------------------------------------------------------------
+# Local GPU / Mesa Userspace Profile Switcher (Stock / Mesa 25.0.7 / Zink+PVR)
+# ------------------------------------------------------------------------------
+GPU_ROOT=""
+GPU_STATE_DIR="/etc/a733-gpu"
+GPU_OPT_DIR="/opt/a733-gpu"
+GPU_ACTIVE_LINK="${GPU_OPT_DIR}/active"
+GPU_PACK_DIR_OVERRIDE=""
+
+gpu_init_paths() {
+    GPU_STATE_DIR="${GPU_ROOT}/etc/a733-gpu"
+    GPU_OPT_DIR="${GPU_ROOT}/opt/a733-gpu"
+    GPU_ACTIVE_LINK="${GPU_OPT_DIR}/active"
+    GPU_ETC="${GPU_ROOT}/etc"
+    GPU_USR="${GPU_ROOT}/usr"
+}
+gpu_init_paths
+
+detect_active_gpu_profile() {
+    if [ -f "${GPU_STATE_DIR}/active-driver" ]; then
+        cat "${GPU_STATE_DIR}/active-driver" 2>/dev/null | tr -d " \r\n"
+    elif [ -L "$GPU_ACTIVE_LINK" ]; then
+        basename "$(dirname "$(readlink "$GPU_ACTIVE_LINK")")"
+    else
+        echo "stock"
+    fi
+}
+
+find_gpu_tarball() {
+    local name="$1"
+    local search_dirs=()
+    [ -n "$GPU_PACK_DIR_OVERRIDE" ] && search_dirs+=("$GPU_PACK_DIR_OVERRIDE")
+    search_dirs+=(
+        "${GPU_OPT_DIR}/packs"
+        "/usr/local/share/a733-gpu"
+        "/srv/drivers/mesa"
+        "/srv/drivers/private-driver-pack"
+        "/srv/drivers/gpu-bundle"
+    )
+    local d
+    for d in "${search_dirs[@]}"; do
+        if [ -f "${d}/${name}" ]; then
+            echo "${d}/${name}"
+            return 0
+        fi
+    done
+    if [ -z "$GPU_ROOT" ] && command -v curl >/dev/null 2>&1; then
+        local dl_dir="${GPU_OPT_DIR}/packs"
+        local url="https://drivers.raccoon.ing/${name}"
+        mkdir -p "$dl_dir"
+        log_info "Downloading ${name} from ${url}..." >&2
+        if curl -fsSL --connect-timeout 5 "$url" -o "${dl_dir}/${name}.tmp"; then
+            if curl -fsSL --connect-timeout 5 "${url}.sha256" -o "${dl_dir}/${name}.sha256.tmp" 2>/dev/null; then
+                local expected actual
+                expected=$(awk "{print \$1}" "${dl_dir}/${name}.sha256.tmp")
+                actual=$(sha256sum "${dl_dir}/${name}.tmp" | awk "{print \$1}")
+                if [ -n "$expected" ] && [ "$expected" != "$actual" ]; then
+                    log_error "SHA256 mismatch for ${name}: expected $expected, got $actual"
+                    rm -f "${dl_dir}/${name}.tmp" "${dl_dir}/${name}.sha256.tmp"
+                    return 1
+                fi
+                mv -f "${dl_dir}/${name}.sha256.tmp" "${dl_dir}/${name}.sha256"
+            fi
+            mv -f "${dl_dir}/${name}.tmp" "${dl_dir}/${name}"
+            echo "${dl_dir}/${name}"
+            return 0
+        fi
+        rm -f "${dl_dir}/${name}.tmp" "${dl_dir}/${name}.sha256.tmp"
+    fi
+    return 1
+}
+
+ensure_powervr_system_integration() {
+    local udev_src="" svc_src=""
+    udev_src=$(find_gpu_tarball "90-powervr-drm.rules" || true)
+    svc_src=$(find_gpu_tarball "powervr-load.service" || true)
+    if [ -n "$udev_src" ] && [ -d ${GPU_ETC}/udev/rules.d ]; then
+        cp -f "$udev_src" ${GPU_ETC}/udev/rules.d/90-powervr-drm.rules 2>/dev/null || true
+    elif [ ! -f ${GPU_ETC}/udev/rules.d/90-powervr-drm.rules ] && [ -d ${GPU_ETC}/udev/rules.d ]; then
+        cat << 'UDEV_EOF' > ${GPU_ETC}/udev/rules.d/90-powervr-drm.rules
+SUBSYSTEM=="drm", KERNEL=="card[1-9]*", KERNELS=="1800000.gpu", TAG+="mutter-device-ignore", TAG-="master-of-seat"
+SUBSYSTEM=="drm", KERNEL=="card0", TAG+="mutter-device-disable-kms-modifiers"
+UDEV_EOF
+    fi
+    if [ -n "$svc_src" ] && [ -d ${GPU_ETC}/systemd/system ]; then
+        cp -f "$svc_src" ${GPU_ETC}/systemd/system/powervr-load.service 2>/dev/null || true
+    fi
+}
+
+normalize_gpu_profile() {
+    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+        stock|distro|default|none|llvmpipe|mesa) echo "stock" ;;
+        powervr_vulkan|powervr-vulkan|powervr|vulkan|pvr-vulkan|vk) echo "powervr_vulkan" ;;
+        mesa25|mesa-25|mesa-25.0.7|25.0.7|kmsro|mesa-25.0.7-pvr-zink-kmsro) echo "mesa25" ;;
+        zink|pvr|zink-pvr|mesa26|mesa-26|mesa-26.3.0|26.3.0|dockseed|mesa-26.3.0-pvr-zink) echo "zink-pvr" ;;
+        *) return 1 ;;
+    esac
+}
+
+switch_gpu_driver_profile() {
+    local raw_profile="$1"
+    local profile
+    profile=$(normalize_gpu_profile "$raw_profile") || {
+        log_error "Unknown GPU profile: '$raw_profile'. Use: mesa (stock), powervr_vulkan, mesa-26.3.0-pvr-zink (zink-pvr), mesa-25.0.7-pvr-zink-kmsro (mesa25)"
+        return 1
+    }
+
+    if [ "$(id -u)" -ne 0 ]; then
+        log_error "Switching system GPU drivers requires root privileges (run with sudo)."
+        return 1
+    fi
+
+    mkdir -p "$GPU_STATE_DIR" "${GPU_OPT_DIR}/profiles" "${GPU_OPT_DIR}/disabled-icd" "${GPU_USR}/share/vulkan/icd.d" "${GPU_USR}/share/glvnd/egl_vendor.d"
+
+    if [ "$profile" = "stock" ]; then
+        log_info "Switching GPU userspace profile to: stock (Distro Default Mesa)..."
+        rm -f "$GPU_ACTIVE_LINK" \
+              ${GPU_ETC}/ld.so.conf.d/00-a733-mesa.conf \
+              ${GPU_ETC}/environment.d/90-a733-gpu.conf \
+              ${GPU_ETC}/profile.d/90-a733-gpu.sh \
+              ${GPU_ETC}/chromium.d/powervr-vulkan
+        rm -f ${GPU_USR}/share/drirc.d/00-pvr-defaults.conf
+        for icd in ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd*.json; do
+            [ -f "$icd" ] && mv -f "$icd" "${GPU_OPT_DIR}/disabled-icd/"
+        done
+        echo "stock" > "${GPU_STATE_DIR}/active-driver"
+        if [ -z "$GPU_ROOT" ] && command -v ldconfig >/dev/null 2>&1; then ldconfig; fi
+        log_info "Activated stock distro Mesa (mesa). Restart display-manager or reboot to apply."
+        return 0
+    fi
+
+    if [ "$profile" = "powervr_vulkan" ]; then
+        local profile_dir="${GPU_OPT_DIR}/profiles/powervr_vulkan"
+        local vk_tb
+        vk_tb=$(find_gpu_tarball "powervr_vulkan.tar.gz") || {
+            log_error "Tarball not found: powervr_vulkan.tar.gz (searched /opt/a733-gpu/packs, /srv/drivers/gpu-bundle, --gpu-pack-dir)"
+            return 1
+        }
+        log_info "Staging powervr_vulkan from ${vk_tb} -> ${profile_dir}..."
+        rm -rf "$profile_dir"
+        mkdir -p "${profile_dir}/usr/lib/aarch64-linux-gnu" "${GPU_USR}/share/drirc.d"
+        local vk_tmp
+        vk_tmp=$(mktemp -d)
+        tar -xzf "$vk_tb" -C "$vk_tmp"
+        cp -af "$vk_tmp/"*.so* "${profile_dir}/usr/lib/aarch64-linux-gnu/" 2>/dev/null || true
+        if [ -f "$vk_tmp/libdisplay-info3.deb" ] && command -v dpkg-deb >/dev/null 2>&1; then
+            dpkg-deb -x "$vk_tmp/libdisplay-info3.deb" "$vk_tmp/deb"
+            cp -af "$vk_tmp/deb/usr/lib/aarch64-linux-gnu/"libdisplay-info* "${profile_dir}/usr/lib/aarch64-linux-gnu/" 2>/dev/null || true
+        fi
+        if [ -f "$vk_tmp/00-pvr-defaults.conf" ]; then
+            cp -f "$vk_tmp/00-pvr-defaults.conf" "${GPU_USR}/share/drirc.d/00-pvr-defaults.conf"
+        fi
+        rm -rf "$vk_tmp"
+
+        mkdir -p "${GPU_ETC}/ld.so.conf.d" "${GPU_ETC}/environment.d" "${GPU_ETC}/profile.d" "${GPU_ETC}/chromium.d" "${GPU_ETC}/udev/rules.d" "${GPU_ETC}/systemd/system"
+        ln -sfn "/opt/a733-gpu/profiles/powervr_vulkan/usr" "$GPU_ACTIVE_LINK"
+        printf "%s\n" "/opt/a733-gpu/active/lib/aarch64-linux-gnu" > "${GPU_ETC}/ld.so.conf.d/00-a733-mesa.conf"
+        cat << ENV_EOF > ${GPU_ETC}/environment.d/90-a733-gpu.conf
+VK_ICD_FILENAMES=${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json
+ENV_EOF
+        cat << PROF_EOF > ${GPU_ETC}/profile.d/90-a733-gpu.sh
+export VK_ICD_FILENAMES="${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json"
+PROF_EOF
+        chmod 0644 ${GPU_ETC}/profile.d/90-a733-gpu.sh
+
+        rm -f ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.*.json
+        cat << ICD_EOF > ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "/opt/a733-gpu/active/lib/aarch64-linux-gnu/libvulkan_powervr_mesa.so",
+        "api_version": "1.4.354"
+    }
+}
+ICD_EOF
+        cat << CHROM_EOF > ${GPU_ETC}/chromium.d/powervr-vulkan
+export PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
+export VK_ICD_FILENAMES=${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json
+export MESA_GLES_VERSION_OVERRIDE=3.0
+CHROM_EOF
+        ensure_powervr_system_integration
+        echo "powervr_vulkan" > "${GPU_STATE_DIR}/active-driver"
+        if [ -z "$GPU_ROOT" ] && command -v ldconfig >/dev/null 2>&1; then ldconfig; fi
+        log_info "Activated GPU profile: powervr_vulkan -> ${GPU_ACTIVE_LINK}"
+        return 0
+    fi
+
+    local profile_dir="${GPU_OPT_DIR}/profiles/${profile}"
+    local tar_name=""
+    if [ "$profile" = "mesa25" ]; then
+        tar_name="mesa-25.0.7-pvr-zink-kmsro-aarch64.tar.gz"
+    else
+        tar_name="mesa-26.3.0-pvr-zink-aarch64.tar.gz"
+    fi
+
+    local tb
+    tb=$(find_gpu_tarball "$tar_name") || {
+        log_error "Tarball not found: $tar_name (searched /opt/a733-gpu/packs, /srv/drivers/mesa, --gpu-pack-dir)"
+        return 1
+    }
+
+    log_info "Staging ${profile} from ${tb} -> ${profile_dir}..."
+    rm -rf "$profile_dir"
+    mkdir -p "$profile_dir"
+    tar -xzf "$tb" -C "$profile_dir"
+
+    if [ "$profile" = "mesa25" ] && [ ! -f "${profile_dir}/usr/lib/aarch64-linux-gnu/libvulkan_powervr_mesa.so" ]; then
+        local vk_tb
+        vk_tb=$(find_gpu_tarball "powervr_vulkan.tar.gz" || true)
+        if [ -n "$vk_tb" ]; then
+            local vk_tmp
+            vk_tmp=$(mktemp -d)
+            tar -xzf "$vk_tb" -C "$vk_tmp"
+            cp -af "$vk_tmp/"*.so* "${profile_dir}/usr/lib/aarch64-linux-gnu/" 2>/dev/null || true
+            if [ -f "$vk_tmp/libdisplay-info3.deb" ] && command -v dpkg-deb >/dev/null 2>&1; then
+                dpkg-deb -x "$vk_tmp/libdisplay-info3.deb" "$vk_tmp/deb"
+                cp -af "$vk_tmp/deb/usr/lib/aarch64-linux-gnu/"libdisplay-info* "${profile_dir}/usr/lib/aarch64-linux-gnu/" 2>/dev/null || true
+            fi
+            rm -rf "$vk_tmp"
+        fi
+    fi
+
+    [ -d "${profile_dir}/usr" ] || {
+        log_error "Invalid Mesa archive layout in ${tb} (missing ./usr directory)."
+        return 1
+    }
+
+    local libdir="${profile_dir}/usr/lib/aarch64-linux-gnu"
+    if [ -d "${libdir}/dri" ]; then
+        ln -sf libdril_dri.so "${libdir}/dri/sunxi-drm_dri.so"
+        ln -sf libdril_dri.so "${libdir}/dri/sun60i-kms_dri.so"
+        ln -sf libdril_dri.so "${libdir}/dri/pvr_dri.so"
+        ln -sf libdril_dri.so "${libdir}/dri/powervr_dri.so"
+    fi
+    if [ -d "${libdir}/gbm" ]; then
+        ln -sf dri_gbm.so "${libdir}/gbm/sunxi-drm_gbm.so"
+        ln -sf dri_gbm.so "${libdir}/gbm/sun60i-kms_gbm.so"
+        ln -sf dri_gbm.so "${libdir}/gbm/pvr_gbm.so"
+        ln -sf dri_gbm.so "${libdir}/gbm/powervr_gbm.so"
+    fi
+
+    mkdir -p "${GPU_ETC}/ld.so.conf.d" "${GPU_ETC}/environment.d" "${GPU_ETC}/profile.d" "${GPU_ETC}/chromium.d" "${GPU_ETC}/udev/rules.d" "${GPU_ETC}/systemd/system"
+    ln -sfn "/opt/a733-gpu/profiles/${profile}/usr" "$GPU_ACTIVE_LINK"
+    printf "%s\n" "/opt/a733-gpu/active/lib/aarch64-linux-gnu" > "${GPU_ETC}/ld.so.conf.d/00-a733-mesa.conf"
+    cat << ENV_EOF > ${GPU_ETC}/environment.d/90-a733-gpu.conf
+LIBGL_DRIVERS_PATH=/opt/a733-gpu/active/lib/aarch64-linux-gnu/dri
+GBM_BACKENDS_PATH=/opt/a733-gpu/active/lib/aarch64-linux-gnu/gbm
+VK_ICD_FILENAMES=${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json
+ENV_EOF
+
+    cat << PROF_EOF > ${GPU_ETC}/profile.d/90-a733-gpu.sh
+export LIBGL_DRIVERS_PATH="/opt/a733-gpu/active/lib/aarch64-linux-gnu/dri"
+export GBM_BACKENDS_PATH="/opt/a733-gpu/active/lib/aarch64-linux-gnu/gbm"
+export VK_ICD_FILENAMES="${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json"
+PROF_EOF
+    chmod 0644 ${GPU_ETC}/profile.d/90-a733-gpu.sh
+
+    local vk_api="1.2.0"
+    [ "$profile" = "zink-pvr" ] && vk_api="1.4.363"
+    rm -f ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.*.json
+    cat << ICD_EOF > ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json
+{
+    "ICD": {
+        "api_version": "${vk_api}",
+        "library_arch": "64",
+        "library_path": "/opt/a733-gpu/active/lib/aarch64-linux-gnu/libvulkan_powervr_mesa.so"
+    },
+    "file_format_version": "1.0.1"
+}
+ICD_EOF
+
+    if [ -f "${profile_dir}/usr/share/glvnd/egl_vendor.d/50_mesa.json" ]; then
+        cp -f "${profile_dir}/usr/share/glvnd/egl_vendor.d/50_mesa.json" "${GPU_USR}/share/glvnd/egl_vendor.d/50_mesa.json"
+    fi
+
+    cat << CHROM_EOF > ${GPU_ETC}/chromium.d/powervr-vulkan
+export PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
+export VK_ICD_FILENAMES=${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json
+export MESA_GLES_VERSION_OVERRIDE=3.0
+CHROM_EOF
+
+    ensure_powervr_system_integration
+    echo "$profile" > "${GPU_STATE_DIR}/active-driver"
+    if [ -z "$GPU_ROOT" ] && command -v ldconfig >/dev/null 2>&1; then ldconfig; fi
+    log_info "Activated GPU profile: ${profile} -> ${GPU_ACTIVE_LINK}"
+}
+
+ui_gpu_driver_menu() {
+    calc_dimensions
+    local cur_prof
+    cur_prof=$(detect_active_gpu_profile)
+    local sel
+    sel=$($UI_TOOL --title "GPU / Mesa Userspace Driver Switcher" \
+        --menu "Current GPU profile: ${cur_prof}\nSelect the active userspace graphics stack:" \
+        17 78 4 \
+        "stock" "Mesa (Stock Distro Mesa / Revert overrides)" \
+        "powervr_vulkan" "PowerVR Vulkan (Rogue BXM Vulkan ICD + Distro Mesa)" \
+        "zink-pvr" "Mesa 26.3.0-pvr-zink (DockSeed pco/pvr + zink + sunxi-drm)" \
+        "mesa25" "Mesa 25.0.7-pvr-zink-kmsro (pvr + zink + sunxi-drm KMSRO)" \
+        3>&1 1>&2 2>&3) || return 0
+    if switch_gpu_driver_profile "$sel"; then
+        $UI_TOOL --title "GPU Profile Switched" --msgbox "Active GPU profile set to: $sel\n\nPlease reboot or restart your display manager to reload libraries." 9 66
+    else
+        $UI_TOOL --title "GPU Switch Failed" --msgbox "Failed to switch GPU profile to: $sel\nCheck tarball availability or permissions." 9 66
+    fi
+}
+
+
+# ------------------------------------------------------------------------------
+# Boot Kernel Verbosity / extlinux.conf Loglevel Switcher (All A733 Boards)
+# ------------------------------------------------------------------------------
+find_all_extlinux_confs() {
+    local candidate found=0
+    for candidate in "${GPU_ROOT}/extlinux/extlinux.conf" "${GPU_ROOT}/boot/extlinux/extlinux.conf" "${GPU_ROOT}/boot/boot/extlinux/extlinux.conf"; do
+        if [ -f "$candidate" ]; then
+            echo "$candidate"
+            found=1
+        fi
+    done
+    [ "$found" -eq 1 ]
+}
+
+find_extlinux_conf() {
+    find_all_extlinux_confs | head -n 1
+    [ -n "$(find_all_extlinux_confs)" ]
+}
+
+detect_extlinux_loglevel() {
+    local cfg
+    cfg=$(find_extlinux_conf 2>/dev/null || true)
+    if [ -z "$cfg" ]; then
+        echo "unknown (extlinux.conf not found)"
+        return 0
+    fi
+    local line lvl quiet_flag=""
+    line=$(grep -E "^[[:space:]]*append[[:space:]]" "$cfg" | head -n 1 || true)
+    lvl=$(echo "$line" | sed -nE "s/.*[[:space:]]loglevel=([0-9]+).*/\1/p")
+    echo "$line" | grep -qE "(^|[[:space:]])quiet([[:space:]]|$)" && quiet_flag=" + quiet"
+    if [ -n "$lvl" ]; then
+        echo "${lvl}${quiet_flag}"
+    else
+        echo "default${quiet_flag}"
+    fi
+}
+
+normalize_loglevel() {
+    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+        8|debug|max|trace) echo "8" ;;
+        7|high|verbose|info) echo "7" ;;
+        6|medium|med|normal|notice) echo "6" ;;
+        5|low|warn|warning) echo "5" ;;
+        4|minimal|min|error|err) echo "4" ;;
+        3|crit) echo "3" ;;
+        2|alert) echo "2" ;;
+        1|quiet|silent) echo "1" ;;
+        0|off|emerg|emergency) echo "0" ;;
+        *) return 1 ;;
+    esac
+}
+
+set_extlinux_loglevel() {
+    local raw_lvl="$1"
+    local lvl
+    lvl=$(normalize_loglevel "$raw_lvl") || {
+        log_error "Invalid loglevel: '$raw_lvl'. Use 8 (debug), 7 (high), 6 (medium), 5 (low), 4 (minimal), 1 (silent), or 0 (off)."
+        return 1
+    }
+
+    if [ "$(id -u)" -ne 0 ]; then
+        log_error "Modifying boot configuration requires root privileges (run with sudo)."
+        return 1
+    fi
+
+    local cfgs cfg
+    cfgs=$(find_all_extlinux_confs) || {
+        log_error "extlinux.conf not found under ${GPU_ROOT}/extlinux/ or ${GPU_ROOT}/boot/extlinux/"
+        return 1
+    }
+
+    while IFS= read -r cfg; do
+        [ -n "$cfg" ] || continue
+        cp -f "$cfg" "${cfg}.bak" 2>/dev/null || true
+
+        local tmp_cfg
+        tmp_cfg=$(mktemp)
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ ^[[:space:]]*append[[:space:]] ]]; then
+                # Strip existing quiet / systemd verbosity tokens so we control them cleanly
+                line=$(echo "$line" | sed -E "s/[[:space:]]+quiet([[:space:]]|$)/\1/g")
+                line=$(echo "$line" | sed -E "s/[[:space:]]+systemd\.show_status=[^[:space:]]+//g")
+                line=$(echo "$line" | sed -E "s/[[:space:]]+systemd\.journald\.forward_to_console=[^[:space:]]+//g")
+                if echo "$line" | grep -qE "[[:space:]]loglevel=[0-9]+"; then
+                    line=$(echo "$line" | sed -E "s/([[:space:]]loglevel=)[0-9]+/\1${lvl}/g")
+                else
+                    line="${line} loglevel=${lvl}"
+                fi
+                if [ "$lvl" -le 1 ]; then
+                    line="${line} quiet systemd.show_status=false"
+                else
+                    line="${line} systemd.show_status=1"
+                fi
+            fi
+            printf "%s\n" "$line" >> "$tmp_cfg"
+        done < "$cfg"
+        mv -f "$tmp_cfg" "$cfg"
+        chmod 0644 "$cfg" 2>/dev/null || true
+    done <<< "$cfgs"
+
+    # Keep *Env.txt verbosity in sync if present
+    local envf
+    for envf in "${GPU_ROOT}/boot/"*Env.txt; do
+        [ -f "$envf" ] || continue
+        if grep -q "^verbosity=" "$envf" 2>/dev/null; then
+            sed -i "s/^verbosity=.*/verbosity=${lvl}/" "$envf"
+        fi
+    done
+
+    sync || true
+    log_info "Updated ${cfg}: loglevel=${lvl}$([ "$lvl" -le 1 ] && echo " + quiet"). Reboot to take effect."
+}
+
+
+detect_board_model() {
+    local model=""
+    if [ -r "${GPU_ROOT}/sys/firmware/devicetree/base/model" ]; then
+        model=$(tr -d "\0" < "${GPU_ROOT}/sys/firmware/devicetree/base/model" 2>/dev/null || true)
+    elif [ -r "/sys/firmware/devicetree/base/model" ]; then
+        model=$(tr -d "\0" < /sys/firmware/devicetree/base/model 2>/dev/null || true)
+    fi
+    if [ -z "$model" ] && [ -r "${GPU_ROOT}/etc/hostname" ]; then
+        model=$(cat "${GPU_ROOT}/etc/hostname" 2>/dev/null | tr -d "\r\n" || true)
+    fi
+    echo "${model:-Allwinner A733 SBC}"
+}
+
+# ------------------------------------------------------------------------------
+# GPU / CMA Memory Size Switcher (extlinux.conf cma= across All A733 Boards)
+# ------------------------------------------------------------------------------
+detect_extlinux_cma() {
+    local cfg
+    cfg=$(find_extlinux_conf 2>/dev/null || true)
+    if [ -z "$cfg" ]; then
+        echo "unknown (extlinux.conf not found)"
+        return 0
+    fi
+    local line cma_val
+    line=$(grep -E "^[[:space:]]*append[[:space:]]" "$cfg" | head -n 1 || true)
+    cma_val=$(echo "$line" | sed -nE "s/.*[[:space:]]cma=([^[:space:]]+).*/\1/p")
+    if [ -n "$cma_val" ]; then
+        echo "$cma_val"
+    else
+        echo "default (kernel)"
+    fi
+}
+
+normalize_cma_size() {
+    local raw
+    raw=$(echo "$1" | tr -d " \r\n" | tr "[:lower:]" "[:upper:]")
+    if [[ "$raw" =~ ^([0-9]+)G$ ]]; then
+        local gb="${BASH_REMATCH[1]}"
+        local mb=$(( gb * 1024 ))
+        if [ "$mb" -ge 64 ] && [ "$mb" -le 4096 ]; then
+            echo "${mb}M"
+            return 0
+        fi
+        return 1
+    elif [[ "$raw" =~ ^([0-9]+)M?$ ]]; then
+        local mb="${BASH_REMATCH[1]}"
+        if [ "$mb" -ge 64 ] && [ "$mb" -le 4096 ]; then
+            echo "${mb}M"
+            return 0
+        fi
+        return 1
+    fi
+    return 1
+}
+
+set_extlinux_cma() {
+    local raw_cma="$1"
+    local cma_val
+    cma_val=$(normalize_cma_size "$raw_cma") || {
+        log_error "Invalid GPU/CMA memory size: '$raw_cma'. Use 64M..4096M (e.g. 128M, 256M, 512M, 1024M)."
+        return 1
+    }
+
+    if [ "$(id -u)" -ne 0 ]; then
+        log_error "Modifying boot configuration requires root privileges (run with sudo)."
+        return 1
+    fi
+
+    local cfgs cfg
+    cfgs=$(find_all_extlinux_confs) || {
+        log_error "extlinux.conf not found under ${GPU_ROOT}/extlinux/ or ${GPU_ROOT}/boot/extlinux/"
+        return 1
+    }
+
+    while IFS= read -r cfg; do
+        [ -n "$cfg" ] || continue
+        cp -f "$cfg" "${cfg}.bak" 2>/dev/null || true
+
+        local tmp_cfg
+        tmp_cfg=$(mktemp)
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ ^[[:space:]]*append[[:space:]] ]]; then
+                if echo "$line" | grep -qE "[[:space:]]cma=[^[:space:]]+"; then
+                    line=$(echo "$line" | sed -E "s/([[:space:]]cma=)[^[:space:]]+/\1${cma_val}/g")
+                else
+                    line="${line} cma=${cma_val}"
+                fi
+            fi
+            printf "%s\n" "$line" >> "$tmp_cfg"
+        done < "$cfg"
+        mv -f "$tmp_cfg" "$cfg"
+        chmod 0644 "$cfg" 2>/dev/null || true
+    done <<< "$cfgs"
+
+    # Keep *Env.txt extraargs cma= in sync if present
+    local envf
+    for envf in "${GPU_ROOT}/boot/"*Env.txt; do
+        [ -f "$envf" ] || continue
+        if grep -qE "^extraargs=.*cma=[^[:space:]]+" "$envf" 2>/dev/null; then
+            sed -i -E "s/(^extraargs=.*cma=)[^[:space:]]+/\1${cma_val}/" "$envf"
+        fi
+    done
+
+    sync || true
+    log_info "Updated ${cfg}: cma=${cma_val}. Reboot to take effect."
+}
+
+normalize_ramlog_size() {
+    local val="${1^^}"
+    val="${val//[[:space:]]/}"
+    val="${val%B}"
+    if [[ "$val" =~ ^[0-9]+$ ]]; then
+        echo "${val}M"
+        return 0
+    fi
+    if [[ "$val" =~ ^[0-9]+M$ ]]; then
+        echo "$val"
+        return 0
+    fi
+    return 1
+}
+
+find_ramlog_conf() {
+    local f
+    for f in /etc/default/a733-ramlog /etc/default/orangepi-ramlog; do
+        if [ -f "$f" ]; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_ramlog_size() {
+    local conf
+    conf=$(find_ramlog_conf 2>/dev/null || true)
+    if [ -n "$conf" ]; then
+        local sz
+        sz=$(awk -F"=" "/^SIZE=/{print \$2}" "$conf" | tail -1 | tr -d "[:space:]\"'")
+        if [ -n "$sz" ]; then
+            echo "$sz"
+            return 0
+        fi
+    fi
+    echo "50M"
+}
+
+set_ramlog_size() {
+    local raw="$1"
+    local norm
+    norm=$(normalize_ramlog_size "$raw") || {
+        echo "Invalid RAM log size: ${raw}. Use e.g. 128M, 256M, 512M." >&2
+        return 1
+    }
+    local mb="${norm%M}"
+    if [ "$mb" -lt 50 ] || [ "$mb" -gt 2048 ]; then
+        echo "RAM log size ${norm} out of safe range (50M - 2048M)." >&2
+        return 1
+    fi
+    local conf
+    conf=$(find_ramlog_conf 2>/dev/null || true)
+    if [ -z "$conf" ]; then
+        echo "No ramlog config found (/etc/default/a733-ramlog or /etc/default/orangepi-ramlog)." >&2
+        return 1
+    fi
+    local target
+    for target in /etc/default/orangepi-ramlog /etc/default/a733-ramlog; do
+        if [ -f "$target" ] && [ ! -L "$target" ]; then
+            if grep -q "^SIZE=" "$target"; then
+                sed -i "s/^SIZE=.*/SIZE=${norm}/" "$target"
+            else
+                echo "SIZE=${norm}" >> "$target"
+            fi
+        fi
+    done
+    if findmnt -n -o FSTYPE /var/log 2>/dev/null | grep -qx "tmpfs"; then
+        mount -o "remount,size=${norm}" /var/log 2>/dev/null || true
+    fi
+    echo "RAM log (/var/log) size set to ${norm}."
+    return 0
+}
+
+ui_ramlog_size_menu() {
+    calc_dimensions
+    local cur_ramlog
+    cur_ramlog=$(detect_ramlog_size)
+    local sel
+    sel=$($UI_TOOL --title "RAM Log Size (/var/log)" \
+        --menu "Current /var/log tmpfs size: ${cur_ramlog}\nSelect RAM log size (applied live and persisted across reboots):" \
+        19 78 6 \
+        "64M"    "64 MB   - Minimal headless" \
+        "128M"   "128 MB  - Default (recommended)" \
+        "256M"   "256 MB  - Balanced (desktop / active logs)" \
+        "512M"   "512 MB  - High (heavy debugging / journals)" \
+        "1024M"  "1024 MB - Extra High (1 GB)" \
+        "CUSTOM" "Enter custom size in MB (50M - 2048M)" \
+        3>&1 1>&2 2>&3) || return 0
+
+    if [ "$sel" = "CUSTOM" ]; then
+        sel=$($UI_TOOL --title "Custom RAM Log Size" \
+            --inputbox "Enter /var/log size in MB (e.g. 128M, 256M, 512M):" \
+            10 64 "$cur_ramlog" 3>&1 1>&2 2>&3) || return 0
+    fi
+
+    if set_ramlog_size "$sel"; then
+        $UI_TOOL --title "RAM Log Size Updated" --msgbox "/var/log RAM log size set to: $(normalize_ramlog_size "$sel")\n\nApplied immediately (if tmpfs) and saved for future boots." 9 66
+    else
+        $UI_TOOL --title "RAM Log Update Failed" --msgbox "Failed to update RAM log size to: ${sel}\nMust be between 50M and 2048M." 9 66
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Pstore Kernel Panic Recovery, Archive, Sanitization & Opt-in Upload
+# ------------------------------------------------------------------------------
+PSTORE_DIR="/sys/fs/pstore"
+CRASH_BASE_DIR="/var/lib/a733-crash"
+CRASH_ARCHIVE_DIR="${CRASH_BASE_DIR}/archive"
+CRASH_PKG_DIR="${CRASH_BASE_DIR}/packages"
+
+pstore_sanitize_stream() {
+    sed -E \
+        -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<REDACTED_MAC>/g' \
+        -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/<REDACTED_IP>/g' \
+        -e 's/((PrivateKey|PresharedKey|psk|password|passwd|secret|token|payment_id)[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1<REDACTED_SECRET>/Ig' \
+        -e 's/\b[0-9a-fA-F]{32}\b/<REDACTED_HEX32>/g'
+}
+
+pstore_has_records() {
+    [ -d "$PSTORE_DIR" ] && [ -n "$(find "$PSTORE_DIR" -maxdepth 1 -type f 2>/dev/null | head -n 1)" ]
+}
+
+pstore_recover_and_package() {
+    if ! pstore_has_records; then
+        echo "No crash records found in ${PSTORE_DIR}."
+        return 1
+    fi
+
+    local crash_id
+    crash_id="$(date -u +%Y%m%d-%H%M%SZ)"
+    local arch_dir="${CRASH_ARCHIVE_DIR}/${crash_id}"
+    local stage_dir
+    stage_dir="$(mktemp -d "${TMP_BASE}/a733_crash_XXXXXX")"
+    mkdir -p "$arch_dir" "$CRASH_PKG_DIR"
+
+    local board_model kernel_ver
+    board_model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || hostname)
+    kernel_ver=$(uname -r)
+
+    {
+        echo "crash_id=${crash_id}"
+        echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "board=${board_model}"
+        echo "kernel=${kernel_ver}"
+        echo "cmdline=$(cat /proc/cmdline 2>/dev/null || true)"
+    } > "${arch_dir}/metadata.txt"
+
+    local f base copied=0
+    for f in "${PSTORE_DIR}"/*; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        if cp -f "$f" "${arch_dir}/${base}" && [ -s "${arch_dir}/${base}" ]; then
+            copied=$((copied + 1))
+        fi
+    done
+
+    if [ "$copied" -eq 0 ]; then
+        rm -rf "$stage_dir"
+        echo "Failed to copy any non-empty records from ${PSTORE_DIR}." >&2
+        return 1
+    fi
+
+    # Clear consumed pstore entries only after verified local archive
+    for f in "${PSTORE_DIR}"/*; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        [ -s "${arch_dir}/${base}" ] && rm -f "$f" 2>/dev/null || true
+    done
+
+    # Build sanitized diagnostic bundle
+    {
+        echo "=== A733 Sanitized Crash Summary ==="
+        echo "Crash ID : ${crash_id}"
+        echo "Board    : ${board_model}"
+        echo "Kernel   : $(uname -a)"
+        echo "Uptime   : $(uptime 2>/dev/null || true)"
+        echo ""
+        echo "=== Memory & Storage ==="
+        free -h 2>/dev/null || true
+        df -h / /boot /var/log 2>/dev/null || true
+    } | pstore_sanitize_stream > "${stage_dir}/summary.txt"
+
+    local preview_file="${CRASH_PKG_DIR}/${crash_id}-preview.txt"
+    cp -f "${stage_dir}/summary.txt" "$preview_file"
+
+    for f in "${arch_dir}"/*; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        [ "$base" = "metadata.txt" ] && continue
+        pstore_sanitize_stream < "$f" > "${stage_dir}/${base}-sanitized.txt"
+        {
+            echo ""
+            echo "=== ${base} (sanitized) ==="
+            cat "${stage_dir}/${base}-sanitized.txt"
+        } >> "$preview_file"
+    done
+
+    local pkg_path="${CRASH_PKG_DIR}/${crash_id}-sanitized.tar.gz"
+    tar -czf "$pkg_path" -C "$stage_dir" .
+    rm -rf "$stage_dir"
+
+    echo "Recovered ${copied} pstore record(s)."
+    echo "Raw archive       : ${arch_dir}"
+    echo "Sanitized package : ${pkg_path}"
+    echo "Inspection preview: ${preview_file}"
+    echo "$crash_id" > "${CRASH_BASE_DIR}/latest_id"
+    return 0
+}
+
+pstore_list_archives() {
+    mkdir -p "$CRASH_PKG_DIR"
+    local found=0 p cid status
+    for p in "${CRASH_PKG_DIR}"/*-sanitized.tar.gz; do
+        [ -f "$p" ] || continue
+        found=1
+        cid="$(basename "$p" -sanitized.tar.gz)"
+        status="pending"
+        [ -f "${CRASH_PKG_DIR}/${cid}.uploaded" ] && status="uploaded"
+        echo "${cid}  [${status}]  ${p}"
+    done
+    [ "$found" -eq 1 ] || echo "No archived crash packages in ${CRASH_PKG_DIR}."
+}
+
+pstore_inspect_package() {
+    local cid="$1"
+    local preview_file="${CRASH_PKG_DIR}/${cid}-preview.txt"
+    if [ ! -f "$preview_file" ]; then
+        echo "Sanitized preview not found for crash ID: ${cid}" >&2
+        return 1
+    fi
+    if [ "$NON_INTERACTIVE" -eq 1 ] || [ "$UI_TOOL" = "text" ]; then
+        cat "$preview_file"
+    else
+        calc_dimensions
+        $UI_TOOL --title "Sanitized Crash Preview (${cid})" --textbox "$preview_file" "$WT_HEIGHT" "$WT_WIDTH"
+    fi
+}
+
+pstore_upload_package() {
+    local cid="$1"
+    local auto_yes="${2:-0}"
+    local pkg_path="${CRASH_PKG_DIR}/${cid}-sanitized.tar.gz"
+    if [ ! -f "$pkg_path" ]; then
+        echo "Sanitized package not found: ${pkg_path}" >&2
+        return 1
+    fi
+
+    if [ "$auto_yes" -ne 1 ]; then
+        if [ "$NON_INTERACTIVE" -eq 1 ]; then
+            echo "Upload aborted: explicit authorization required (--yes)." >&2
+            return 1
+        fi
+        if [ "$UI_TOOL" = "text" ]; then
+            read -r -p "Authorize upload of sanitized package ${cid} to community crash endpoint? [y/N]: " ans
+            [[ "$ans" =~ ^[Yy]$ ]] || { echo "Upload cancelled."; return 1; }
+        else
+            $UI_TOOL --title "Authorize Crash Report Upload"                 --yesno "Upload sanitized crash package (${cid})?\n\nFile: ${pkg_path}\nNo raw unredacted logs will be sent." 11 72 || return 1
+        fi
+    fi
+
+    local backend
+    backend=$(detect_backend_url)
+    if ! curl -fsS --connect-timeout 3 --max-time 5 "${backend}/api/v1/health" >/dev/null 2>&1; then
+        echo "Backend unreachable (${backend}). Package remains archived locally at ${pkg_path} for later upload." >&2
+        return 1
+    fi
+
+    local board_model http_code resp_file
+    board_model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || hostname)
+    resp_file="$(mktemp "${TMP_BASE}/a733_crash_resp_XXXXXX")"
+    http_code=$(curl -sS -w "%{http_code}" -o "$resp_file" -X POST "${backend}/api/v1/crash-report"         -F "file=@${pkg_path}"         -F "crash_id=${cid}"         -F "board=${board_model}"         -F "kernel=$(uname -r)"         -F "tier=community" 2>/dev/null || echo "000")
+
+    if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+        date -u +%Y-%m-%dT%H:%M:%SZ > "${CRASH_PKG_DIR}/${cid}.uploaded"
+        echo "Crash report ${cid} uploaded (HTTP ${http_code})."
+        rm -f "$resp_file"
+        return 0
+    else
+        echo "Upload failed (HTTP ${http_code}). Package kept locally at ${pkg_path}." >&2
+        rm -f "$resp_file"
+        return 1
+    fi
+}
+
+ui_pstore_menu() {
+    while :; do
+        calc_dimensions
+        local pstore_count=0
+        if [ -d "$PSTORE_DIR" ]; then
+            pstore_count=$(find "$PSTORE_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l)
+        fi
+        local choice
+        choice=$($UI_TOOL --title "Crash & Pstore Diagnostics"             --menu "Pending /sys/fs/pstore records: ${pstore_count}\nArchive: ${CRASH_BASE_DIR}\nSelect an action:"             "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT"             "1" "Recover, Archive & Sanitize Crash from /sys/fs/pstore"             "2" "Inspect & Upload Archived Crash Reports"             "3" "Show /sys/fs/pstore Kernel Support Status"             "0" "Back to Main Menu"             3>&1 1>&2 2>&3) || break
+
+        case "$choice" in
+            1)
+                if pstore_recover_and_package >/tmp/a733_pstore_out.txt 2>&1; then
+                    local cid
+                    cid=$(cat "${CRASH_BASE_DIR}/latest_id" 2>/dev/null || true)
+                    $UI_TOOL --title "Crash Archived & Sanitized" --textbox /tmp/a733_pstore_out.txt 14 74
+                    if [ -n "$cid" ]; then
+                        pstore_inspect_package "$cid" || true
+                        if $UI_TOOL --title "Optional Crash Upload" --yesno "Would you like to authorize uploading sanitized crash package ${cid} now?\n\n(You can also upload later from option 2 if offline.)" 11 72; then
+                            pstore_upload_package "$cid" 1 >/tmp/a733_pstore_up.txt 2>&1 || true
+                            $UI_TOOL --title "Upload Result" --textbox /tmp/a733_pstore_up.txt 10 72
+                            rm -f /tmp/a733_pstore_up.txt
+                        fi
+                    fi
+                else
+                    $UI_TOOL --title "Pstore Recovery" --textbox /tmp/a733_pstore_out.txt 10 68
+                fi
+                rm -f /tmp/a733_pstore_out.txt
+                ;;
+            2)
+                local items=() p cid st
+                for p in "${CRASH_PKG_DIR}"/*-sanitized.tar.gz; do
+                    [ -f "$p" ] || continue
+                    cid="$(basename "$p" -sanitized.tar.gz)"
+                    st="pending"
+                    [ -f "${CRASH_PKG_DIR}/${cid}.uploaded" ] && st="uploaded"
+                    items+=("$cid" "Status: ${st}")
+                done
+                if [ ${#items[@]} -eq 0 ]; then
+                    $UI_TOOL --title "No Archived Reports" --msgbox "No sanitized crash packages found in ${CRASH_PKG_DIR}." 8 66
+                else
+                    local sel_id
+                    sel_id=$($UI_TOOL --title "Archived Crash Reports" --menu "Select a crash ID to inspect or upload:" "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" "${items[@]}" 3>&1 1>&2 2>&3) || continue
+                    pstore_inspect_package "$sel_id" || true
+                    if $UI_TOOL --title "Authorize Upload" --yesno "Authorize upload of sanitized crash package ${sel_id}?" 9 64; then
+                        pstore_upload_package "$sel_id" 1 >/tmp/a733_pstore_up.txt 2>&1 || true
+                        $UI_TOOL --title "Upload Result" --textbox /tmp/a733_pstore_up.txt 10 72
+                        rm -f /tmp/a733_pstore_up.txt
+                    fi
+                fi
+                ;;
+            3)
+                local tmp_st
+                tmp_st=$(mktemp "${TMP_BASE}/a733_pstore_st_XXXXXX")
+                {
+                    echo "=== /sys/fs/pstore ==="
+                    ls -la "$PSTORE_DIR" 2>/dev/null || echo "(not mounted)"
+                    echo ""
+                    echo "=== Archived Crash Packages ==="
+                    pstore_list_archives
+                } > "$tmp_st"
+                $UI_TOOL --title "Pstore Status" --textbox "$tmp_st" "$WT_HEIGHT" "$WT_WIDTH"
+                rm -f "$tmp_st"
+                ;;
+            0) break ;;
+        esac
+    done
+}
+
+ui_gpu_memory_menu() {
+    calc_dimensions
+    local cur_cma
+    cur_cma=$(detect_extlinux_cma)
+    local sel
+    sel=$($UI_TOOL --title "GPU / CMA Memory Size (extlinux.conf)" \
+        --menu "Current CMA / GPU Memory: ${cur_cma}\nSelect contiguous memory reserved for GPU, VPU & Display (all A733 boards):" \
+        19 78 7 \
+        "128M"   "128 MB  - Minimal (more RAM for system, light headless/2D)" \
+        "256M"   "256 MB  - Default (recommended for desktop & standard 3D)" \
+        "384M"   "384 MB  - Balanced (desktop + hardware video decode)" \
+        "512M"   "512 MB  - High (heavy Vulkan/Zink, 4K decode & multi-display)" \
+        "768M"   "768 MB  - Extra High (large textures / multi-context GPU)" \
+        "1024M"  "1024 MB - Maximum (1 GB CMA reservation)" \
+        "CUSTOM" "Enter custom CMA size in MB (64M - 4096M)" \
+        3>&1 1>&2 2>&3) || return 0
+
+    if [ "$sel" = "CUSTOM" ]; then
+        sel=$($UI_TOOL --title "Custom GPU / CMA Memory Size" \
+            --inputbox "Enter CMA memory size in MB (e.g. 256M, 512M, 1024M):" \
+            10 64 "$cur_cma" 3>&1 1>&2 2>&3) || return 0
+    fi
+
+    if set_extlinux_cma "$sel"; then
+        $UI_TOOL --title "GPU / CMA Memory Updated" --msgbox "extlinux.conf CMA / GPU memory set to: $(normalize_cma_size "$sel")\n\nReboot for the new memory reservation to take effect." 9 66
+    else
+        $UI_TOOL --title "GPU / CMA Update Failed" --msgbox "Failed to update extlinux.conf cma=${sel}.\nCheck permissions or /boot/extlinux/extlinux.conf." 9 66
+    fi
+}
+
+ui_loglevel_menu() {
+    calc_dimensions
+    local cur_lvl
+    cur_lvl=$(detect_extlinux_loglevel)
+        cur_ramlog=$(detect_ramlog_size)
+    local sel
+    sel=$($UI_TOOL --title "Boot Kernel Verbosity (extlinux.conf)" \
+        --menu "Current extlinux.conf loglevel: ${cur_lvl}\nSelect kernel console logging verbosity (all A733 boards):" \
+        19 78 7 \
+        "8" "Debug / Max   (loglevel=8 - all kernel debug messages)" \
+        "7" "High / Info   (loglevel=7 - standard verbose boot logs)" \
+        "6" "Medium        (loglevel=6 - informational notices)" \
+        "5" "Low / Warn    (loglevel=5 - warnings and errors only)" \
+        "4" "Minimal       (loglevel=4 - errors and critical only)" \
+        "1" "Silent        (loglevel=1 + quiet - clean splash/console)" \
+        "0" "Off           (loglevel=0 + quiet - emergency messages only)" \
+        3>&1 1>&2 2>&3) || return 0
+    if set_extlinux_loglevel "$sel"; then
+        $UI_TOOL --title "Boot Loglevel Updated" --msgbox "extlinux.conf kernel loglevel set to: ${sel}\n\nReboot for the new boot verbosity to take effect." 9 66
+    else
+        $UI_TOOL --title "Boot Loglevel Failed" --msgbox "Failed to update extlinux.conf loglevel to: ${sel}\nCheck permissions or /boot/extlinux/extlinux.conf." 9 66
+    fi
+}
+
 ui_diagnostics_screen() {
     local backend
     local hwid
@@ -1130,64 +2088,39 @@ ui_offline_bundle_menu() {
     run_module_workflow "$selected_mod" "$hwid" "$kernel" "$payment_id" "$backend" 1 0
 }
 
-ui_main_menu() {
+ui_advanced_menu() {
     while :; do
         calc_dimensions
-        local cur_hwid
-        local cur_kver
-        local cur_backend
+        local cur_hwid cur_kver
         cur_hwid=$(detect_hwid)
         cur_kver=$(detect_kernel)
-        cur_backend=$(detect_backend_url)
-
-        local title="Orange Pi 4 Pro Driver Configuration Tool (orangepi-config)"
-        local menu_desc="SoC: Allwinner A733 | Kernel: $cur_kver | SID: ${cur_hwid:0:8}...\nSelect an action:"
 
         local choice
-        choice=$($UI_TOOL --title "$title" \
-            --menu "$menu_desc" "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+        choice=$($UI_TOOL --title "Driver Modules & Backend (Advanced)" \
+            --menu "Kernel: ${cur_kver} | SID: ${cur_hwid:0:8}...\nSelect an action:" \
+            "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
             "1" "Activate AIC8800 Wi-Fi 6 & Bluetooth 5.4 Subsystem" \
             "2" "Activate PowerVR Rogue BXM-4-64 GPU & Mesa Vulkan 1.2" \
             "3" "Activate All Modules (Full Driver Pack)" \
             "4" "Download Offline USB Driver Bundle (Sneakernet / No Network)" \
             "5" "Re-compile / Upgrade Drivers for New Kernel" \
-            "6" "System Diagnostics & Installed Driver Status" \
-            "7" "Backend Server URL Configuration" \
-            "8" "Payment License Token Settings" \
-            "9" "Hardware 128-bit SoC eFuse SID Settings" \
-            "10" "Launch Standalone Python Curses Interface" \
-            "0" "Exit orangepi-config" \
+            "6" "Backend Server URL Configuration" \
+            "7" "Payment License Token Settings" \
+            "8" "Hardware 128-bit SoC eFuse SID Settings" \
+            "9" "Launch Standalone Python Curses Interface" \
+            "0" "Back to Main Menu" \
             3>&1 1>&2 2>&3) || break
 
         case "$choice" in
-            1)
-                ui_activate_module_dialog "aic8800" "AIC8800 Wi-Fi 6 & Bluetooth 5.4"
-                ;;
-            2)
-                ui_activate_module_dialog "powervr" "PowerVR Rogue BXM GPU & Vulkan 1.2"
-                ;;
-            3)
-                ui_activate_module_dialog "all" "All Modules (Full Driver Pack)"
-                ;;
-            4)
-                ui_offline_bundle_menu
-                ;;
-            5)
-                ui_recompile_kernel_menu
-                ;;
-            6)
-                ui_diagnostics_screen
-                ;;
-            7)
-                ui_configure_backend
-                ;;
-            8)
-                ui_configure_payment
-                ;;
+            1) ui_activate_module_dialog "aic8800" "AIC8800 Wi-Fi 6 & Bluetooth 5.4" ;;
+            2) ui_activate_module_dialog "powervr" "PowerVR Rogue BXM GPU & Vulkan 1.2" ;;
+            3) ui_activate_module_dialog "all" "All Modules (Full Driver Pack)" ;;
+            4) ui_offline_bundle_menu ;;
+            5) ui_recompile_kernel_menu ;;
+            6) ui_configure_backend ;;
+            7) ui_configure_payment ;;
+            8) ui_configure_hwid ;;
             9)
-                ui_configure_hwid
-                ;;
-            10)
                 local curses_script
                 curses_script="$(dirname "$0")/orangepi-curses.py"
                 [ -f "$curses_script" ] || curses_script="/usr/local/bin/orangepi-curses.py"
@@ -1197,12 +2130,840 @@ ui_main_menu() {
                     $UI_TOOL --title "File Not Found" --msgbox "Python curses interface script not found:\n$curses_script" 8 60
                 fi
                 ;;
-            0)
-                break
+            0) break ;;
+            *) break ;;
+        esac
+    done
+}
+
+# ------------------------------------------------------------------------------
+# Hardware Device Tree Toggle (fdtget / fdtput on /boot/board.dtb)
+# ------------------------------------------------------------------------------
+show_msgbox() {
+    local title="$1"
+    local msg="$2"
+    if [ "$UI_TOOL" = "text" ]; then
+        echo "[$title] $msg"
+    else
+        $UI_TOOL --title "$title" --msgbox "$msg" 10 66
+    fi
+}
+
+update_self_a733_config() {
+    local branch="main"
+    case "$(uname -r)" in
+        7.*) branch="linux-7.4-wip" ;;
+    esac
+    local url="https://raw.githubusercontent.com/jonas5/Allwinner-A733-kernel/${branch}/overlay/usr/local/bin/a733-config"
+    local tmp_file
+    tmp_file=$(mktemp /tmp/a733-config.XXXXXX)
+    log_info "Downloading latest a733-config from ${branch}..."
+    if ! curl -fsSL --connect-timeout 5 --max-time 20 "$url" -o "$tmp_file"; then
+        rm -f "$tmp_file"
+        show_msgbox "Update Failed" "Could not download a733-config from:\n$url"
+        return 1
+    fi
+    if ! head -n 1 "$tmp_file" | grep -q "^#!/bin/bash" || ! bash -n "$tmp_file" 2>/dev/null; then
+        rm -f "$tmp_file"
+        show_msgbox "Update Failed" "Downloaded file failed syntax validation."
+        return 1
+    fi
+    install -m 0755 "$tmp_file" /usr/local/bin/a733-config
+    rm -f "$tmp_file"
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        log_info "Updated /usr/local/bin/a733-config from branch ${branch}."
+        return 0
+    fi
+    show_msgbox "Update Complete" "Updated a733-config from branch .\n\nReloading menu..."
+    exec /usr/local/bin/a733-config
+}
+
+detect_board_dtb() {
+    if [ -f /boot/board.dtb ]; then
+        echo "/boot/board.dtb"
+    elif [ -f /boot/dtb/allwinner/board.dtb ]; then
+        echo "/boot/dtb/allwinner/board.dtb"
+    else
+        echo ""
+    fi
+}
+
+ensure_fdt_tools() {
+    if command -v fdtget >/dev/null 2>&1 && command -v fdtput >/dev/null 2>&1; then
+        return 0
+    fi
+    log_info "Installing device-tree-compiler (fdtget/fdtput)..."
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq device-tree-compiler
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm dtc
+    else
+        log_error "fdtget/fdtput not found and no supported package manager available."
+        return 1
+    fi
+}
+
+ensure_board_dtb_backup() {
+    local dtb="$1"
+    if [ -n "$dtb" ] && [ -f "$dtb" ] && [ ! -f "${dtb}.orig" ]; then
+        cp -f "$dtb" "${dtb}.orig"
+        log_info "Saved original DTB backup: ${dtb}.orig"
+    fi
+}
+
+list_hw_nodes_for_category() {
+    local dtb="$1"
+    local cat="$2"
+    local nodes
+    nodes=$(fdtget -l "$dtb" /soc@3000000 2>/dev/null || true)
+    local n
+    for n in $nodes; do
+        case "$cat" in
+            uart)
+                case "$n" in
+                    serial@2500000) continue ;; # Keep primary debug UART0 protected
+                    serial@*) echo "$n" ;;
+                esac
                 ;;
-            *)
-                break
+            i2c)
+                case "$n" in i2c@*) echo "$n" ;; esac
                 ;;
+            spi)
+                case "$n" in spi@*) echo "$n" ;; esac
+                ;;
+            pwm)
+                case "$n" in pwm@*|pwm0@*|pwm1@*|s_pwm0@*) echo "$n" ;; esac
+                ;;
+            all)
+                case "$n" in
+                    serial@2500000) continue ;;
+                    serial@*|i2c@*|spi@*|pwm@*|pwm0@*|pwm1@*|s_pwm0@*) echo "$n" ;;
+                esac
+                ;;
+        esac
+    done
+}
+
+get_hw_node_status() {
+    local dtb="$1"
+    local node="$2"
+    local st
+    st=$(fdtget "$dtb" "/soc@3000000/${node}" status 2>/dev/null || echo "okay")
+    [ -z "$st" ] && st="okay"
+    echo "$st"
+}
+
+sync_efi_board_dtb() {
+    local dtb="$1"
+    [ -f "$dtb" ] || return 0
+    if [ -f /boot/efi/board.dtb ]; then
+        cp -f "$dtb" /boot/efi/board.dtb
+        sync
+        return 0
+    fi
+    [ -d /sys/firmware/efi ] || return 0
+    local root_src esp_dev mnt
+    root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+    if [[ "$root_src" =~ ^(/dev/mmcblk[0-9]+|/dev/nvme[0-9]+n[0-9]+)p[0-9]+$ ]]; then
+        esp_dev="${BASH_REMATCH[1]}p1"
+    elif [[ "$root_src" =~ ^(/dev/sd[a-z]+)[0-9]+$ ]]; then
+        esp_dev="${BASH_REMATCH[1]}1"
+    else
+        esp_dev=$(blkid -t TYPE=vfat -o device 2>/dev/null | head -n1 || true)
+    fi
+    [ -b "$esp_dev" ] || return 0
+    mnt=$(mktemp -d /tmp/a733-esp.XXXXXX)
+    if mount "$esp_dev" "$mnt" 2>/dev/null; then
+        if [ -f "$mnt/board.dtb" ] || [ -f "$mnt/EFI/BOOT/grub.cfg" ]; then
+            cp -f "$dtb" "$mnt/board.dtb"
+            sync
+        fi
+        umount "$mnt" 2>/dev/null || true
+    fi
+    rmdir "$mnt" 2>/dev/null || true
+}
+
+set_hw_node_status() {
+    local node="$1"
+    local new_status="$2"
+    local dtb
+    dtb=$(detect_board_dtb)
+    [ -n "$dtb" ] || { log_error "No /boot/board.dtb found."; return 1; }
+    ensure_fdt_tools || return 1
+    ensure_board_dtb_backup "$dtb"
+    fdtput -t s "$dtb" "/soc@3000000/${node}" status "$new_status"
+    sync_efi_board_dtb "$dtb"
+}
+
+hw_list_cli() {
+    local dtb
+    dtb=$(detect_board_dtb)
+    [ -n "$dtb" ] || { log_error "No /boot/board.dtb found."; return 1; }
+    ensure_fdt_tools || return 1
+    echo "DTB: $dtb"
+    local n st
+    for n in $(list_hw_nodes_for_category "$dtb" "all"); do
+        st=$(get_hw_node_status "$dtb" "$n")
+        printf "  %-22s %s\n" "$n" "$st"
+    done
+}
+
+hw_reset_dtb() {
+    local dtb
+    dtb=$(detect_board_dtb)
+    [ -n "$dtb" ] || { log_error "No /boot/board.dtb found."; return 1; }
+    if [ ! -f "${dtb}.orig" ]; then
+        log_info "No ${dtb}.orig backup exists (DTB is already at default)."
+        return 0
+    fi
+    cp -f "${dtb}.orig" "$dtb"
+    sync_efi_board_dtb "$dtb"
+    log_info "Restored ${dtb} from ${dtb}.orig. Reboot to take effect."
+}
+
+ui_hw_category_checklist() {
+    local dtb="$1"
+    local cat="$2"
+    local title="$3"
+    local nodes
+    nodes=$(list_hw_nodes_for_category "$dtb" "$cat")
+    if [ -z "$nodes" ]; then
+        show_msgbox "$title" "No ${cat} nodes found in ${dtb}."
+        return 0
+    fi
+
+    if [ "$UI_TOOL" = "text" ]; then
+        echo "=== $title ($dtb) ==="
+        local n st
+        for n in $nodes; do
+            st=$(get_hw_node_status "$dtb" "$n")
+            echo "  $n : $st"
+        done
+        read -r -p "Enter node name to toggle (or Enter to go back): " tnode
+        [ -z "$tnode" ] && return 0
+        st=$(get_hw_node_status "$dtb" "$tnode")
+        if [ "$st" = "okay" ]; then
+            set_hw_node_status "$tnode" "disabled"
+            echo "Set $tnode -> disabled (reboot to apply)"
+        else
+            set_hw_node_status "$tnode" "okay"
+            echo "Set $tnode -> okay (reboot to apply)"
+        fi
+        return 0
+    fi
+
+    local args=() n st state_flag
+    for n in $nodes; do
+        st=$(get_hw_node_status "$dtb" "$n")
+        if [ "$st" = "okay" ]; then
+            state_flag="ON"
+        else
+            state_flag="OFF"
+        fi
+        args+=("$n" "DT node /soc@3000000/$n" "$state_flag")
+    done
+
+    local selected
+    selected=$($UI_TOOL --title "$title"         --checklist "Select devices to ENABLE (Space to toggle, Enter to save):"         "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT"         "${args[@]}"         3>&1 1>&2 2>&3) || return 0
+
+    local changed=0 want_status cur_status
+    for n in $nodes; do
+        if echo " $selected " | grep -q " "${n}" \| ${n} "; then
+            want_status="okay"
+        else
+            want_status="disabled"
+        fi
+        cur_status=$(get_hw_node_status "$dtb" "$n")
+        if [ "$cur_status" != "$want_status" ]; then
+            set_hw_node_status "$n" "$want_status"
+            changed=1
+        fi
+    done
+
+    if [ "$changed" -eq 1 ]; then
+        if [ "$UI_TOOL" = "text" ]; then
+            echo "[WARNING] Updated ${dtb}. A reboot is required for hardware changes to take effect."
+            read -r -p "Reboot now? [y/N]: " rb
+            case "$rb" in y|Y) reboot ;; esac
+        else
+            if $UI_TOOL --title "Reboot Required" --yesno "Updated ${dtb}.\n\nWARNING: Hardware Device Tree changes will NOT take effect until you reboot.\n\nReboot now?" 11 66; then
+                reboot
+            fi
+        fi
+    fi
+}
+
+ui_hardware_menu() {
+    local dtb
+    dtb=$(detect_board_dtb)
+    if [ -z "$dtb" ]; then
+        show_msgbox "Hardware" "Could not find /boot/board.dtb."
+        return 1
+    fi
+    if ! ensure_fdt_tools; then
+        show_msgbox "Hardware" "Failed to install device-tree-compiler (fdtget/fdtput)."
+        return 1
+    fi
+
+    while true; do
+        calc_dimensions
+        local choice
+        if [ "$UI_TOOL" = "text" ]; then
+            echo "=== Hardware Devices ($dtb) ==="
+            echo "  1) UART Serial Ports (ttyS1..ttyS5)"
+            echo "  2) I2C Buses"
+            echo "  3) SPI Buses"
+            echo "  4) PWM Controllers & Channels"
+            echo "  5) Reset all to board defaults"
+            echo "  0) Back"
+            read -r -p "Select [0-5]: " choice
+        else
+            choice=$($UI_TOOL --title "Hardware (Device Tree)"                 --menu "Toggle on-board peripherals in ${dtb} (reboot required):"                 "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT"                 "1" "UART Serial Ports (ttyS0 protected)"                 "2" "I2C Buses"                 "3" "SPI Buses"                 "4" "PWM Controllers & Channels"                 "5" "Reset all to board defaults"                 "0" "Back"                 3>&1 1>&2 2>&3) || break
+        fi
+
+        case "$choice" in
+            1) ui_hw_category_checklist "$dtb" "uart" "Hardware: UART Serial Ports" ;;
+            2) ui_hw_category_checklist "$dtb" "i2c" "Hardware: I2C Buses" ;;
+            3) ui_hw_category_checklist "$dtb" "spi" "Hardware: SPI Buses" ;;
+            4) ui_hw_category_checklist "$dtb" "pwm" "Hardware: PWM Controllers & Channels" ;;
+            5) hw_reset_dtb && show_msgbox "Hardware Reset" "Restored ${dtb} from backup. Reboot to apply." ;;
+            0) break ;;
+            *) break ;;
+        esac
+    done
+}
+
+ui_install_sd_to_nvme() {
+    [ -b /dev/nvme0n1 ] || {
+        show_msgbox "Install to NVMe" "No NVMe drive (/dev/nvme0n1) detected."
+        return 1
+    }
+    local root_src
+    root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+    case "$root_src" in
+        /dev/nvme*)
+            show_msgbox "Install to NVMe" "Already booted from NVMe (${root_src})."
+            return 0
+            ;;
+    esac
+    if [ "$UI_TOOL" = "text" ]; then
+        read -r -p "ERASE /dev/nvme0n1 and flash SPI-NOR for EDK2 NVMe boot? [y/N]: " ans
+        [[ "$ans" =~ ^[Yy]$ ]] || return 0
+    else
+        $UI_TOOL --title "Install SD to NVMe (EDK2)" --yesno             "This will ERASE all data on /dev/nvme0n1, copy this SD card OS to NVMe, and update SPI-NOR (/dev/mtd0) for standalone EDK2 NVMe boot.\n\nContinue?"             12 72 || return 0
+    fi
+    local nvme_script="/usr/local/sbin/a733-sd-to-nvme"
+    if [ ! -x "$nvme_script" ]; then
+        mkdir -p /usr/local/sbin /usr/share/a733
+        curl -fsSL "https://raw.githubusercontent.com/jonas5/Allwinner-A733-kernel/linux-7.4-wip/scripts/a733-sd-to-nvme.sh" -o "$nvme_script"
+        chmod 0755 "$nvme_script"
+    fi
+    if [ ! -f /usr/share/a733/boot0_spinor.fex ]; then
+        mkdir -p /usr/share/a733
+        curl -fsSL "https://raw.githubusercontent.com/jonas5/Allwinner-A733-kernel/linux-7.4-wip/boards/orangepi-4-pro/bootloader/boot0_spinor.fex" -o /usr/share/a733/boot0_spinor.fex || true
+    fi
+    "$nvme_script" --yes
+    echo ""
+    read -r -p "Press Enter to return to a733-config..." _
+}
+
+
+# ------------------------------------------------------------------------------
+# Kernel Upgrade (GitHub Releases — select kernel for current board/distro/flavour)
+# ------------------------------------------------------------------------------
+detect_release_tag_parts() {
+    local model board_tag arch_board release="" flavour=""
+    model=$(detect_board_model)
+    case "$model" in
+        *OrangePi*4*Pro*|*"Orange Pi 4 Pro"*|*orangepi-4-pro*)
+            board_tag="orangepi-4-pro"; arch_board="orangepi-4-pro" ;;
+        *A7A*|*a7a*)
+            board_tag="radxa-cubie-a7a"; arch_board="radxa-a7a" ;;
+        *A7S*|*a7s*)
+            board_tag="radxa-cubie-a7s"; arch_board="radxa-a7s" ;;
+        *BPI-M8*|*Banana*M8*|*bananapi-m8*)
+            board_tag="bananapi-m8"; arch_board="bananapi-m8" ;;
+        *)
+            board_tag="orangepi-4-pro"; arch_board="orangepi-4-pro" ;;
+    esac
+
+    local pretty="" os_id="" codename=""
+    if [ -r /etc/os-release ]; then
+        pretty=$(grep -E '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"')
+        os_id=$(grep -E '^ID=' /etc/os-release | cut -d= -f2- | tr -d '"')
+        codename=$(grep -E '^VERSION_CODENAME=' /etc/os-release | cut -d= -f2- | tr -d '"')
+    fi
+
+    if [ "$os_id" = "arch" ] || [ "$os_id" = "archarm" ]; then
+        release="archlinux"
+    else
+        # Check PRETTY_NAME / /etc/issue for "(<release> <flavour>)"
+        local paren=""
+        paren=$(printf '%s\n' "$pretty" | sed -n 's/.*(\([^)]*\)).*/\1/p')
+        if [ -z "$paren" ] && [ -r /etc/issue ]; then
+            paren=$(head -n 1 /etc/issue | sed -n 's/.*(\([^)]*\)).*/\1/p')
+        fi
+        if [ -n "$paren" ]; then
+            for tok in $paren; do
+                case "$tok" in
+                    noble|resolute|trixie|bookworm) release="$tok" ;;
+                    minimal|server|desktop-xfce) flavour="$tok" ;;
+                esac
+            done
+        fi
+        [ -z "$release" ] && release="${codename:-trixie}"
+    fi
+
+    if [ -z "$flavour" ]; then
+        if command -v startxfce4 >/dev/null 2>&1 || dpkg -s xfce4-session >/dev/null 2>&1; then
+            flavour="desktop-xfce"
+        else
+            flavour="minimal"
+        fi
+    fi
+
+    echo "${board_tag}|${arch_board}|${release}|${flavour}"
+}
+
+build_release_tag() {
+    local board_tag="$1" arch_board="$2" release="$3" flavour="$4"
+    if [ "$release" = "archlinux" ]; then
+        echo "${arch_board}-archlinux-${flavour}"
+    else
+        echo "${board_tag}-${release}-${flavour}"
+    fi
+}
+
+fetch_github_release_kernels() {
+    local tag="$1"
+    local json_file="$2"
+    local api_url="https://api.github.com/repos/jonas5/Allwinner-A733-kernel/releases/tags/${tag}"
+    curl -fsSL --connect-timeout 8 --max-time 25 \
+        -H "Accept: application/vnd.github+json" \
+        "$api_url" -o "$json_file" 2>/dev/null || return 1
+
+    python3 - "$json_file" << 'PY_PARSE'
+import json, re, sys
+from collections import defaultdict
+
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+
+groups = defaultdict(dict)
+dates = {}
+
+for a in data.get("assets", []):
+    name = a.get("name", "")
+    url = a.get("browser_download_url", "")
+    upd = (a.get("updated_at") or "")[:10]
+    m_img = re.match(r'^linux-image-next-sun60iw2_linux([0-9]+\.[0-9]+(?:\.[0-9]+)?)_.*\.deb$', name)
+    m_hdr = re.match(r'^linux-headers-next-sun60iw2_linux([0-9]+\.[0-9]+(?:\.[0-9]+)?)_.*\.deb$', name)
+    m_mod = re.match(r'^.+_linux([0-9]+\.[0-9]+(?:\.[0-9]+)?)-modules\.tar\.xz$', name)
+    if m_img:
+        v = m_img.group(1)
+        groups[v]["image"] = url
+        dates[v] = max(dates.get(v, ""), upd)
+    elif m_hdr:
+        v = m_hdr.group(1)
+        groups[v]["headers"] = url
+        dates[v] = max(dates.get(v, ""), upd)
+    elif m_mod:
+        v = m_mod.group(1)
+        groups[v]["modules"] = url
+        dates[v] = max(dates.get(v, ""), upd)
+
+def ver_key(v):
+    return tuple(int(x) for x in v.split("."))
+
+for v in sorted(groups.keys(), key=ver_key, reverse=True):
+    g = groups[v]
+    if not g.get("image") and not g.get("modules"):
+        continue
+    parts = [k for k in ("image", "headers", "modules") if k in g]
+    print(f"{v}|{dates.get(v, '')}|{'+'.join(parts)}|{g.get('image','')}|{g.get('headers','')}|{g.get('modules','')}")
+PY_PARSE
+}
+
+update_bootloaders_for_kernel() {
+    local kver="$1"
+    local vmlinux="/boot/vmlinux-${kver}"
+    local initrd="/boot/initrd.img-${kver}"
+
+    if [ ! -f "$vmlinux" ]; then
+        log_warn "Missing ${vmlinux}; skipping bootloader update."
+        return 1
+    fi
+
+    if [ ! -f "$initrd" ] && command -v update-initramfs >/dev/null 2>&1; then
+        log_info "Generating ${initrd}..."
+        update-initramfs -c -k "$kver" >/dev/null 2>&1 || update-initramfs -u -k "$kver" >/dev/null 2>&1 || true
+    fi
+
+    # 1. Update U-Boot extlinux.conf
+    if [ -f /boot/extlinux/extlinux.conf ]; then
+        cp -f /boot/extlinux/extlinux.conf /boot/extlinux/extlinux.conf.bak
+        sed -i -E "s|^([[:space:]]*linux[[:space:]]+).*|\\1${vmlinux}|" /boot/extlinux/extlinux.conf
+        if [ -f "$initrd" ]; then
+            sed -i -E "s|^([[:space:]]*initrd[[:space:]]+).*|\\1${initrd}|" /boot/extlinux/extlinux.conf
+        fi
+        log_info "Updated /boot/extlinux/extlinux.conf -> ${kver}"
+    fi
+
+    # 2. Update EDK2 EFI System Partition (if present on /boot/efi or p1)
+    local esp_dir="" did_mount=0 tmp_esp=""
+    if [ -f /boot/efi/EFI/BOOT/grub.cfg ]; then
+        esp_dir="/boot/efi"
+    else
+        for dev in /dev/nvme0n1p1 /dev/mmcblk0p1 /dev/mmcblk1p1; do
+            [ -b "$dev" ] || continue
+            tmp_esp=$(mktemp -d /tmp/a733-esp.XXXXXX)
+            if mount "$dev" "$tmp_esp" 2>/dev/null; then
+                if [ -f "${tmp_esp}/EFI/BOOT/grub.cfg" ]; then
+                    esp_dir="$tmp_esp"
+                    did_mount=1
+                    break
+                fi
+                umount "$tmp_esp" 2>/dev/null || true
+            fi
+            rmdir "$tmp_esp" 2>/dev/null || true
+            tmp_esp=""
+        done
+    fi
+
+    if [ -n "$esp_dir" ] && [ -f "${esp_dir}/EFI/BOOT/grub.cfg" ]; then
+        cp -f "$vmlinux" "${esp_dir}/vmlinux-${kver}"
+        [ -f "$initrd" ] && cp -f "$initrd" "${esp_dir}/initrd.img-${kver}"
+        local grub_cfg="${esp_dir}/EFI/BOOT/grub.cfg"
+        cp -f "$grub_cfg" "${grub_cfg}.bak"
+        sed -i -E "s|^([[:space:]]*linux[[:space:]]+)/vmlinux-[^[:space:]]+|\\1/vmlinux-${kver}|" "$grub_cfg"
+        if [ -f "$initrd" ]; then
+            sed -i -E "s|^([[:space:]]*initrd[[:space:]]+)/initrd\\.img-[^[:space:]]+|\\1/initrd.img-${kver}|" "$grub_cfg"
+        fi
+        log_info "Updated EDK2 ${grub_cfg} -> ${kver}"
+        sync || true
+        if [ "$did_mount" -eq 1 ]; then
+            umount "$esp_dir" 2>/dev/null || true
+            rmdir "$esp_dir" 2>/dev/null || true
+        fi
+    fi
+    sync || true
+    return 0
+}
+
+install_kernel_release_entry() {
+    local ver="$1" img_url="$2" hdr_url="$3" mod_url="$4"
+    local work_dir
+    work_dir=$(mktemp -d /tmp/a733-kupgrade.XXXXXX)
+
+    if ! command -v dpkg >/dev/null 2>&1; then
+        rm -rf "$work_dir"
+        show_msgbox "Unsupported Distro" "Automatic .deb kernel upgrade requires Debian/Ubuntu (dpkg).\nFor Arch Linux ARM, use pacman or extract the *-modules.tar.xz manually."
+        return 1
+    fi
+
+    local debs=()
+    if [ -n "$img_url" ]; then
+        log_info "Downloading linux-image (${ver})..."
+        if ! curl -fL --progress-bar "$img_url" -o "${work_dir}/linux-image.deb"; then
+            rm -rf "$work_dir"
+            show_msgbox "Download Failed" "Failed to download kernel image:\n${img_url}"
+            return 1
+        fi
+        debs+=("${work_dir}/linux-image.deb")
+    fi
+
+    if [ -n "$hdr_url" ]; then
+        log_info "Downloading linux-headers (${ver})..."
+        if curl -fL --progress-bar "$hdr_url" -o "${work_dir}/linux-headers.deb"; then
+            debs+=("${work_dir}/linux-headers.deb")
+        else
+            log_warn "Headers download failed; continuing without headers."
+        fi
+    fi
+
+    if [ -n "$mod_url" ]; then
+        log_info "Downloading out-of-tree modules (${ver})..."
+        if ! curl -fL --progress-bar "$mod_url" -o "${work_dir}/modules.tar.xz"; then
+            log_warn "Modules tarball download failed; continuing with .deb modules only."
+            rm -f "${work_dir}/modules.tar.xz"
+        fi
+    fi
+
+    if [ -f /etc/orangepi-release ] && ! grep -q '^INITRD_ARCH=' /etc/orangepi-release; then
+        echo 'INITRD_ARCH=arm64' >> /etc/orangepi-release
+    fi
+
+    if [ "${#debs[@]}" -gt 0 ]; then
+        log_info "Installing kernel packages..."
+        if ! DEBIAN_FRONTEND=noninteractive dpkg -i "${debs[@]}"; then
+            rm -rf "$work_dir"
+            show_msgbox "Install Failed" "dpkg -i failed while installing kernel ${ver}."
+            return 1
+        fi
+    fi
+
+    local kver=""
+    if [ -f "${work_dir}/modules.tar.xz" ]; then
+        kver=$(tar -tf "${work_dir}/modules.tar.xz" 2>/dev/null | grep -E '^(\./)?[^/]+/$' | head -n 1 | sed 's|^\./||; s|/$||')
+        log_info "Extracting modules (${kver:-unknown}) to /lib/modules/..."
+        tar -xJf "${work_dir}/modules.tar.xz" -C /lib/modules/
+    fi
+    if [ -z "$kver" ] && [ -f "${work_dir}/linux-image.deb" ]; then
+        kver=$(dpkg-deb -c "${work_dir}/linux-image.deb" 2>/dev/null | awk '/\/boot\/vmlinux-/{print $NF}' | head -n 1 | sed 's|.*/vmlinux-||')
+    fi
+
+    if [ -n "$kver" ]; then
+        depmod -a "$kver" || true
+        update_bootloaders_for_kernel "$kver" || true
+    fi
+
+    rm -rf "$work_dir"
+
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        log_info "Kernel ${ver} (${kver}) installed. Reboot to activate."
+        return 0
+    fi
+
+    if $UI_TOOL --title "Kernel Upgrade Complete" --yesno "Installed Linux ${ver} (${kver}).\n\nReboot now to boot the new kernel?" 10 64; then
+        sync || true
+        reboot
+    fi
+    return 0
+}
+
+ui_kernel_upgrade_menu() {
+    local parts board_tag arch_board release flavour
+    parts=$(detect_release_tag_parts)
+    IFS='|' read -r board_tag arch_board release flavour <<< "$parts"
+
+    while true; do
+        local tag
+        tag=$(build_release_tag "$board_tag" "$arch_board" "$release" "$flavour")
+        local json_file
+        json_file=$(mktemp /tmp/a733-rel.XXXXXX)
+        log_info "Fetching GitHub release '${tag}'..."
+        local entries=""
+        entries=$(fetch_github_release_kernels "$tag" "$json_file" || true)
+        rm -f "$json_file"
+
+        if [ -z "$entries" ]; then
+            if [ "$NON_INTERACTIVE" -eq 1 ]; then
+                log_error "No kernel release assets found for tag '${tag}'."
+                return 1
+            fi
+            if ! $UI_TOOL --title "No Release Found" --yesno "Could not find kernel assets for:\n  ${tag}\n\nChange Board / Distro / Flavour?" 11 66; then
+                return 1
+            fi
+        else
+            if [ "$NON_INTERACTIVE" -eq 1 ]; then
+                local chosen=""
+                if [ -n "$CLI_KERNEL" ]; then
+                    chosen=$(printf '%s\n' "$entries" | awk -F'|' -v k="$CLI_KERNEL" '$1 == k {print; exit}')
+                else
+                    chosen=$(printf '%s\n' "$entries" | head -n 1)
+                fi
+                if [ -z "$chosen" ]; then
+                    log_error "Requested kernel '${CLI_KERNEL}' not found in release '${tag}'."
+                    return 1
+                fi
+                IFS='|' read -r c_ver c_date c_parts c_img c_hdr c_mod <<< "$chosen"
+                install_kernel_release_entry "$c_ver" "$c_img" "$c_hdr" "$c_mod"
+                return $?
+            fi
+
+            local menu_items=()
+            local line ver dt pdesc img hdr mod
+            while IFS='|' read -r ver dt pdesc img hdr mod; do
+                [ -n "$ver" ] || continue
+                menu_items+=("$ver" "Linux ${ver}  (${pdesc}, ${dt})")
+            done <<< "$entries"
+            menu_items+=("CHANGE" "Change target (${board_tag} / ${release} / ${flavour})")
+            menu_items+=("0" "Back")
+
+            local pick
+            if [ "$UI_TOOL" = "text" ]; then
+                echo "Release tag: ${tag} (running: $(uname -r))"
+                printf '%s\n' "$entries" | awk -F'|' '{print "  " $1 "  (" $3 ", " $2 ")"}'
+                read -r -p "Enter kernel version (or 'CHANGE' / '0'): " pick
+            else
+                pick=$($UI_TOOL --title "Kernel Upgrade (GitHub Releases)" \
+                    --menu "Running: $(uname -r)\nRelease: ${tag}\n\nSelect a kernel version to install:" \
+                    "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                    "${menu_items[@]}" \
+                    3>&1 1>&2 2>&3) || return 0
+            fi
+
+            [ "$pick" = "0" ] && return 0
+            if [ "$pick" != "CHANGE" ]; then
+                local chosen
+                chosen=$(printf '%s\n' "$entries" | awk -F'|' -v k="$pick" '$1 == k {print; exit}')
+                if [ -n "$chosen" ]; then
+                    IFS='|' read -r c_ver c_date c_parts c_img c_hdr c_mod <<< "$chosen"
+                    if [ "$UI_TOOL" = "text" ] || $UI_TOOL --title "Confirm Kernel Upgrade" --yesno "Install Linux ${c_ver} (${c_parts}) from:\n  ${tag}\n\nProceed?" 11 66; then
+                        install_kernel_release_entry "$c_ver" "$c_img" "$c_hdr" "$c_mod"
+                    fi
+                fi
+                return 0
+            fi
+        fi
+
+        # Change target board / distro / flavour
+        if [ "$UI_TOOL" != "text" ]; then
+            board_tag=$($UI_TOOL --title "Select Board" --menu "Target board:" "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                "orangepi-4-pro" "Orange Pi 4 Pro" \
+                "radxa-cubie-a7a" "Radxa Cubie A7A" \
+                "radxa-cubie-a7s" "Radxa Cubie A7S" \
+                "bananapi-m8" "Banana Pi BPI-M8" \
+                3>&1 1>&2 2>&3) || return 0
+            case "$board_tag" in
+                radxa-cubie-a7a) arch_board="radxa-a7a" ;;
+                radxa-cubie-a7s) arch_board="radxa-a7s" ;;
+                *) arch_board="$board_tag" ;;
+            esac
+            release=$($UI_TOOL --title "Select Distro" --menu "Target distribution:" "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                "trixie" "Debian Trixie" \
+                "noble" "Ubuntu Noble" \
+                "resolute" "Ubuntu Resolute Raccoon" \
+                "bookworm" "Debian Bookworm" \
+                3>&1 1>&2 2>&3) || return 0
+            flavour=$($UI_TOOL --title "Select Flavour" --menu "Target flavour:" "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                "minimal" "Minimal" \
+                "server" "Server" \
+                "desktop-xfce" "Desktop XFCE" \
+                3>&1 1>&2 2>&3) || return 0
+        else
+            return 1
+        fi
+    done
+}
+
+ui_gpu_menu() {
+    while :; do
+        calc_dimensions
+        local cur_gpu cur_cma choice
+        cur_gpu=$(detect_active_gpu_profile)
+        cur_cma=$(detect_extlinux_cma)
+        if [ "$UI_TOOL" = "text" ]; then
+            echo "======================================================================"
+            echo "  GPU & Display (Driver: ${cur_gpu} | CMA: ${cur_cma})"
+            echo "======================================================================"
+            echo "  1) GPU / Mesa Userspace Driver (${cur_gpu})"
+            echo "  2) GPU / CMA Memory Size       (${cur_cma})"
+            echo "  0) Back to Main Menu"
+            read -r -p "Select [0-2]: " choice
+        else
+            choice=$($UI_TOOL --title "GPU & Display" \
+                --menu "Active GPU: ${cur_gpu} | CMA Memory: ${cur_cma}\nSelect a graphics configuration option:" \
+                "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                "1" "GPU / Mesa Driver         (${cur_gpu})" \
+                "2" "GPU / CMA Memory Size     (${cur_cma})" \
+                "0" "Back to Main Menu" \
+                3>&1 1>&2 2>&3) || break
+        fi
+
+        case "$choice" in
+            1) ui_gpu_driver_menu ;;
+            2) ui_gpu_memory_menu ;;
+            0) break ;;
+            *) break ;;
+        esac
+    done
+}
+
+ui_updates_menu() {
+    while :; do
+        calc_dimensions
+        local cur_kver choice
+        cur_kver=$(detect_kernel)
+        if [ "$UI_TOOL" = "text" ]; then
+            echo "======================================================================"
+            echo "  Updates (Kernel: ${cur_kver})"
+            echo "======================================================================"
+            echo "  1) Upgrade Kernel (GitHub Releases)"
+            echo "  2) Update a733-config (Latest from GitHub)"
+            echo "  3) Re-compile / Upgrade Drivers for Kernel"
+            echo "  0) Back to Main Menu"
+            read -r -p "Select [0-3]: " choice
+        else
+            choice=$($UI_TOOL --title "Updates" \
+                --menu "Running Kernel: ${cur_kver}\nSelect an update action:" \
+                "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                "1" "Upgrade Kernel            (Select from GitHub Releases)" \
+                "2" "Update a733-config        (Download latest from GitHub)" \
+                "3" "Upgrade / Recompile Drivers for Kernel" \
+                "0" "Back to Main Menu" \
+                3>&1 1>&2 2>&3) || break
+        fi
+
+        case "$choice" in
+            1) ui_kernel_upgrade_menu ;;
+            2) update_self_a733_config ;;
+            3) ui_recompile_kernel_menu ;;
+            0) break ;;
+            *) break ;;
+        esac
+    done
+}
+
+ui_main_menu() {
+    while :; do
+        calc_dimensions
+        local board_model cur_kver cur_gpu cur_cma cur_lvl cur_ramlog
+        board_model=$(detect_board_model)
+        cur_kver=$(detect_kernel)
+        cur_gpu=$(detect_active_gpu_profile)
+        cur_cma=$(detect_extlinux_cma)
+        cur_lvl=$(detect_extlinux_loglevel)
+        cur_ramlog=$(detect_ramlog_size)
+
+        local title="${board_model} Setup (a733-config)"
+        local menu_desc="Board: ${board_model} | Kernel: ${cur_kver}\nGPU: ${cur_gpu} | CMA: ${cur_cma} | Loglevel: ${cur_lvl}\n\nSelect a configuration option:"
+
+        if [ "$UI_TOOL" = "text" ]; then
+            echo "======================================================================"
+            echo "  $title"
+            echo "  GPU: $cur_gpu | CMA: $cur_cma | Loglevel: $cur_lvl"
+            echo "======================================================================"
+            echo "  1) GPU & Display (Driver / CMA Memory)"
+            echo "  2) Boot Kernel Verbosity (extlinux.conf loglevel)"
+            echo "  3) System Diagnostics & Driver Status"
+            echo "  4) Driver Modules & Backend (Advanced)"
+            echo "  5) Hardware (UART / I2C / SPI / PWM)"
+            echo "  6) Updates (Kernel / a733-config / Drivers)"
+            echo "  7) Install SD to NVMe (EDK2)"
+            echo "  8) RAM Log Size (/var/log: ${cur_ramlog})"
+            echo "  9) Crash & Pstore Diagnostics"
+            echo "  0) Exit"
+            read -r -p "Select [0-9]: " choice
+        else
+            local choice
+            choice=$($UI_TOOL --title "$title" \
+                --menu "$menu_desc" "$WT_HEIGHT" "$WT_WIDTH" "$WT_MENU_HEIGHT" \
+                "1" "GPU & Display             (${cur_gpu}, ${cur_cma})" \
+                "2" "Boot Kernel Verbosity     (loglevel=${cur_lvl})" \
+                "3" "System Diagnostics & Installed Driver Status" \
+                "4" "Driver Modules & Backend  (AIC8800 / PowerVR / Offline)" \
+                "5" "Hardware Devices          (UART / I2C / SPI / PWM)" \
+                "6" "Updates                   (Kernel / a733-config / Drivers)" \
+                "7" "Install SD to NVMe        (Copy OS & Flash SPI-NOR)" \
+                "8" "RAM Log Size (/var/log)   (${cur_ramlog})" \
+                "9" "Crash & Pstore Diagnostics (Recover / Inspect / Upload)" \
+                "0" "Exit a733-config" \
+                3>&1 1>&2 2>&3) || break
+        fi
+
+        case "$choice" in
+            1) ui_gpu_menu ;;
+            2) ui_loglevel_menu ;;
+            3) ui_diagnostics_screen ;;
+            4) ui_advanced_menu ;;
+            5) ui_hardware_menu ;;
+            6) ui_updates_menu ;;
+            7) ui_install_sd_to_nvme ;;
+            8) ui_ramlog_size_menu ;;
+            9) ui_pstore_menu ;;
+            0) break ;;
+            *) break ;;
         esac
     done
 }
@@ -1225,8 +2986,25 @@ Interactive Mode:
 
 Non-Interactive / Automation Options:
   -n, --non-interactive       Execute non-interactively without prompting or launching TUI
+      --gpu-driver <profile>  Switch GPU userspace stack: 'mesa' (stock), 'powervr_vulkan',
+                              'mesa-26.3.0-pvr-zink' (zink-pvr), 'mesa-25.0.7-pvr-zink-kmsro' (mesa25)
+      --gpu-pack-dir <path>   Directory containing GPU/Mesa tarballs
+      --gpu-status            Show active GPU userspace driver profile
+      --gpu-mem <size>        Set extlinux.conf GPU/CMA memory size (e.g. 128M, 256M, 512M, 1024M)
+      --gpu-mem-status        Show current extlinux.conf GPU/CMA memory size (alias: --cma-status)
+      --ramlog-size <size>    Set /var/log a733-ramlog tmpfs size (e.g. 128M, 256M, 512M)
+      --ramlog-status         Show current /var/log RAM log size
+      --pstore-recover        Recover, archive, and sanitize /sys/fs/pstore crashes
+      --pstore-list           List archived sanitized crash packages
+      --pstore-inspect <id>   Inspect sanitized crash preview for <id>
+      --pstore-upload <id>    Upload sanitized package <id> (requires --yes in CLI)
+      --yes                   Explicitly authorize --pstore-upload in CLI mode
+      --loglevel <level>      Set extlinux.conf kernel loglevel: 8 (debug), 7 (high), 6 (medium),
+                              5 (low), 4 (minimal), 1 (silent), 0 (off)
+      --loglevel-status       Show current extlinux.conf kernel loglevel
   -a, --activate <module>     Module to build: 'all', 'aic8800', 'powervr', 'wifi_ap', 'kali_wifi_ap', 'libreelec'
       --recompile             Explicit flag to compile/recompile for specified or current kernel
+      --kernel-upgrade        Upgrade kernel from newest GitHub Release for current board/distro/flavour
   -k, --kernel <version>      Target kernel version (default: current \$(uname -r))
       --hwid <32-hex-sid>     SoC 128-bit eFuse SID override (32 hex characters)
   -b, --backend <url>         Backend API server URL (default: https://drivers.raccoon.ing)
@@ -1271,8 +3049,27 @@ CLI_PAYMENT_ID=""
 CLI_OUTPUT_DIR=""
 CLI_NO_INSTALL=0
 DO_CHECK_HEALTH=0
+DO_HW_LIST=0
+CLI_HW_ENABLE=""
+CLI_HW_DISABLE=""
+DO_HW_RESET=0
+DO_UPDATE=0
 DO_STATUS=0
 DO_RECOMPILE=0
+DO_KERNEL_UPGRADE=0
+CLI_GPU_DRIVER=""
+DO_GPU_STATUS=0
+CLI_LOGLEVEL=""
+DO_LOGLEVEL_STATUS=0
+CLI_GPU_MEM=""
+DO_GPU_MEM_STATUS=0
+CLI_RAMLOG_SIZE=""
+DO_RAMLOG_STATUS=0
+DO_PSTORE_RECOVER=0
+DO_PSTORE_LIST=0
+CLI_PSTORE_INSPECT=""
+CLI_PSTORE_UPLOAD=""
+CLI_PSTORE_YES=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -1294,6 +3091,10 @@ while [ $# -gt 0 ]; do
             ;;
         --recompile)
             DO_RECOMPILE=1
+            shift
+            ;;
+        --kernel-upgrade)
+            DO_KERNEL_UPGRADE=1
             shift
             ;;
         -k|--kernel)
@@ -1325,6 +3126,104 @@ while [ $# -gt 0 ]; do
             NON_INTERACTIVE=1
             shift
             ;;
+        --gpu-driver)
+            CLI_GPU_DRIVER="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --gpu-pack-dir)
+            GPU_PACK_DIR_OVERRIDE="$2"
+            shift 2
+            ;;
+        --root)
+            GPU_ROOT="${2%/}"
+            gpu_init_paths
+            shift 2
+            ;;
+        --gpu-status)
+            DO_GPU_STATUS=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --loglevel)
+            CLI_LOGLEVEL="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --ramlog-size)
+            CLI_RAMLOG_SIZE="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --pstore-recover)
+            DO_PSTORE_RECOVER=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --pstore-list)
+            DO_PSTORE_LIST=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --pstore-inspect)
+            CLI_PSTORE_INSPECT="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --pstore-upload)
+            CLI_PSTORE_UPLOAD="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --yes)
+            CLI_PSTORE_YES=1
+            shift
+            ;;
+        --ramlog-status)
+            DO_RAMLOG_STATUS=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --loglevel-status)
+            DO_LOGLEVEL_STATUS=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --gpu-mem|--cma)
+            CLI_GPU_MEM="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --gpu-mem-status|--cma-status)
+            DO_GPU_MEM_STATUS=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --hw-list)
+            DO_HW_LIST=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --hw-enable)
+            CLI_HW_ENABLE="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --hw-disable)
+            CLI_HW_DISABLE="$2"
+            NON_INTERACTIVE=1
+            shift 2
+            ;;
+        --update)
+            DO_UPDATE=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        --hw-reset)
+            DO_HW_RESET=1
+            NON_INTERACTIVE=1
+            shift
+            ;;
         --status)
             DO_STATUS=1
             NON_INTERACTIVE=1
@@ -1353,6 +3252,104 @@ if [ "$DO_CHECK_HEALTH" -eq 1 ]; then
     fi
 fi
 
+# Handle --hw-list / --hw-enable / --hw-disable / --hw-reset
+if [ "$DO_HW_LIST" -eq 1 ]; then
+    hw_list_cli
+    exit $?
+fi
+if [ -n "$CLI_HW_ENABLE" ]; then
+    set_hw_node_status "$CLI_HW_ENABLE" "okay"
+    log_info "Enabled $CLI_HW_ENABLE in /boot/board.dtb. WARNING: Reboot required to take effect."
+    exit $?
+fi
+if [ -n "$CLI_HW_DISABLE" ]; then
+    set_hw_node_status "$CLI_HW_DISABLE" "disabled"
+    log_info "Disabled $CLI_HW_DISABLE in /boot/board.dtb. WARNING: Reboot required to take effect."
+    exit $?
+fi
+if [ "$DO_HW_RESET" -eq 1 ]; then
+    hw_reset_dtb
+    exit $?
+fi
+if [ "$DO_UPDATE" -eq 1 ]; then
+    update_self_a733_config
+    exit $?
+fi
+
+# Handle --gpu-status
+if [ "$DO_GPU_STATUS" -eq 1 ]; then
+    echo "Active GPU profile: $(detect_active_gpu_profile)"
+    [ -L "$GPU_ACTIVE_LINK" ] && echo "Active prefix: $(readlink "$GPU_ACTIVE_LINK")"
+    [ -f ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json ] && echo "Vulkan ICD: ${GPU_USR}/share/vulkan/icd.d/powervr_mesa_icd.json"
+    exit 0
+fi
+
+# Handle --gpu-driver
+if [ -n "$CLI_GPU_DRIVER" ]; then
+    switch_gpu_driver_profile "$CLI_GPU_DRIVER"
+    exit $?
+fi
+
+# Handle --loglevel-status
+if [ "$DO_LOGLEVEL_STATUS" -eq 1 ]; then
+    EXT_CFG=$(find_extlinux_conf 2>/dev/null || true)
+    echo "extlinux.conf: ${EXT_CFG:-not found}"
+    echo "Active loglevel: $(detect_extlinux_loglevel)"
+    exit 0
+fi
+
+# Handle --loglevel
+if [ -n "$CLI_LOGLEVEL" ]; then
+    set_extlinux_loglevel "$CLI_LOGLEVEL"
+    exit $?
+fi
+
+# Handle --gpu-mem-status
+if [ "$DO_GPU_MEM_STATUS" -eq 1 ]; then
+    EXT_CFG=$(find_extlinux_conf 2>/dev/null || true)
+    echo "extlinux.conf: ${EXT_CFG:-not found}"
+    echo "Active GPU/CMA memory: $(detect_extlinux_cma)"
+    exit 0
+fi
+
+# Handle --gpu-mem
+if [ -n "$CLI_GPU_MEM" ]; then
+    set_extlinux_cma "$CLI_GPU_MEM"
+    exit $?
+fi
+
+# Handle --ramlog-status
+if [ "$DO_RAMLOG_STATUS" -eq 1 ]; then
+    echo "Ramlog config: $(find_ramlog_conf 2>/dev/null || echo not found)"
+    echo "Configured size: $(detect_ramlog_size)"
+    df -h /var/log 2>/dev/null || true
+    exit 0
+fi
+
+# Handle --ramlog-size
+if [ -n "$CLI_RAMLOG_SIZE" ]; then
+    set_ramlog_size "$CLI_RAMLOG_SIZE"
+    exit $?
+fi
+
+# Handle --pstore-recover / --pstore-list / --pstore-inspect / --pstore-upload
+if [ "$DO_PSTORE_RECOVER" -eq 1 ]; then
+    pstore_recover_and_package
+    exit $?
+fi
+if [ "$DO_PSTORE_LIST" -eq 1 ]; then
+    pstore_list_archives
+    exit 0
+fi
+if [ -n "$CLI_PSTORE_INSPECT" ]; then
+    pstore_inspect_package "$CLI_PSTORE_INSPECT"
+    exit $?
+fi
+if [ -n "$CLI_PSTORE_UPLOAD" ]; then
+    pstore_upload_package "$CLI_PSTORE_UPLOAD" "$CLI_PSTORE_YES"
+    exit $?
+fi
+
 # Handle --status
 if [ "$DO_STATUS" -eq 1 ]; then
     BE_URL=$(detect_backend_url)
@@ -1361,6 +3358,12 @@ if [ "$DO_STATUS" -eq 1 ]; then
     PAY_ID=$(detect_payment_id)
     get_diagnostics_report "$BE_URL" "$HW_SID" "$K_VER" "$PAY_ID"
     exit 0
+fi
+
+if [ "$DO_KERNEL_UPGRADE" -eq 1 ]; then
+    choose_ui_tool
+    ui_kernel_upgrade_menu
+    exit $?
 fi
 
 # Handle CLI module activation

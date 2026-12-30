@@ -1,5 +1,5 @@
 diff --git a/.gitignore b/.gitignore
-index ee7931b..bb5140a 100644
+index 485ea85..b719a7e 100644
 --- a/.gitignore
 +++ b/.gitignore
 @@ -28,6 +28,7 @@ mkimage.sh
@@ -10,7 +10,7 @@ index ee7931b..bb5140a 100644
  !external/config/kernel
  !external/packages/bsp/common/etc/kernel
  !external/packages/bsp/rk3588/etc/kernel
-@@ -60,3 +61,16 @@ external/cache/sources/arm-trusted-firmware-sunxi-mainline
+@@ -63,3 +64,16 @@ external/cache/sources/arm-trusted-firmware-sunxi-mainline
  external/cache/debs/arm64/balenaEtcher-1.7.9+5945ab1f-arm64.AppImage
  external/cache/debs/arm64/balena-etcher-electron_1.7.9+5945ab1f_arm64.deb
  external/packages/bsp/overlays_cix/opt/make_bios_image/bios_flash/bios*.bin
@@ -28,11 +28,15 @@ index ee7931b..bb5140a 100644
 +external/cache/sources/allwinner-bsp/
 +
 diff --git a/external/config/boards/orangepi4pro.conf b/external/config/boards/orangepi4pro.conf
-index 3674a3b..4759345 100755
+index 3674a3b..b3e18c2 100755
 --- a/external/config/boards/orangepi4pro.conf
 +++ b/external/config/boards/orangepi4pro.conf
-@@ -5,8 +5,10 @@ BOOTCONFIG="sun60iw2p1_t736_defconfig"
- BOOT_LOGO="desktop"
+@@ -2,11 +2,13 @@
+ BOARD_NAME="Orange Pi 4 Pro"
+ BOARDFAMILY="sun60iw2"
+ BOOTCONFIG="sun60iw2p1_t736_defconfig"
+-BOOT_LOGO="desktop"
++BOOT_LOGO="no"
  BOOT_FDT_FILE="allwinner/sun60i-a733-orangepi-4-pro.dtb"
  MODULES="aic8800_fdrv aic8800_btlpm pvrsrvkm"
 -KERNEL_TARGET="current legacy"
@@ -42,12 +46,13 @@ index 3674a3b..4759345 100755
  DISTRIB_TYPE_LEGACY="bookworm jammy bullseye"
 +DISTRIB_TYPE_NEXT="bookworm trixie resolute"
  SKIP_BOOTSPLASH="yes" # Skip boot splash patch, conflicts with CONFIG_VT=yes
- REVISION="1.1.0"
+-REVISION="1.1.0"
++REVISION="1.2.0"
 diff --git a/external/config/sources/families/sun60iw2.conf b/external/config/sources/families/sun60iw2.conf
-index 8a88ba9..b1d4262 100644
+index 8a88ba9..7bbe247 100644
 --- a/external/config/sources/families/sun60iw2.conf
 +++ b/external/config/sources/families/sun60iw2.conf
-@@ -52,8 +52,82 @@ case $BRANCH in
+@@ -52,8 +52,84 @@ case $BRANCH in
  			LINUXCONFIG="linux-sun60iw2-current-a733"
  		fi
  	;;
@@ -58,6 +63,8 @@ index 8a88ba9..b1d4262 100644
 +		# config time (see custom_kernel_config below).
 +		if [[ $GITEE_SERVER == yes ]]; then
 +			KERNELSOURCE="https://gitee.com/mirrors/linux.git"
++		elif [[ $MAINLINE_MIRROR == google ]]; then
++			KERNELSOURCE="https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable.git"
 +		else
 +			KERNELSOURCE="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
 +		fi
@@ -130,7 +137,7 @@ index 8a88ba9..b1d4262 100644
  family_tweaks_s()
  {
  	if [[ ${DESKTOP_ENVIRONMENT} == gnome ]]; then
-@@ -120,7 +194,7 @@ family_tweaks_s()
+@@ -120,7 +196,7 @@ family_tweaks_s()
  
  	fi
  
@@ -139,7 +146,7 @@ index 8a88ba9..b1d4262 100644
  		SERIALCON="ttyS0"
  	fi
  
-@@ -161,8 +235,12 @@ family_tweaks_s()
+@@ -161,8 +237,12 @@ family_tweaks_s()
  
  		local version
  		version=$(grab_version "$LINUXSOURCEDIR")
@@ -154,7 +161,7 @@ index 8a88ba9..b1d4262 100644
  		depmod -b $SDCARD $version-$BOARDFAMILY
  
  		wget -nc -P ${EXTER}/cache/debs/arm64/ https://dl.google.com/linux/direct/google-chrome-stable_current_arm64.deb >>"${DEST}"/${LOG_SUBPATH}/install.log 2>&1
-@@ -182,7 +260,7 @@ family_tweaks_bsp()
+@@ -182,7 +262,7 @@ family_tweaks_bsp()
  uboot_custom_postprocess()
  {
  
@@ -164,10 +171,10 @@ index 8a88ba9..b1d4262 100644
  		local BIN_PATH="${EXTER}/packages/pack-uboot/${BOARDFAMILY}/bin"
  		rm dts/*.dts sys_config ${BOARD}-u-boot-current.dtb -r 
 diff --git a/scripts/compilation.sh b/scripts/compilation.sh
-index 59c4f9c..7e6a617 100755
+index a900fa0..8f69aee 100755
 --- a/scripts/compilation.sh
 +++ b/scripts/compilation.sh
-@@ -493,6 +493,7 @@ CUSTOM_KERNEL_CONFIG
+@@ -545,6 +545,7 @@ CUSTOM_KERNEL_CONFIG
  	echo -e "\n\t== kernel ==\n" >> "${DEST}"/${LOG_SUBPATH}/compilation.log
  	eval CCACHE_BASEDIR="$(pwd)" env PATH="${toolchain}:${PATH}" \
  		'make $CTHREADS ARCH=$ARCHITECTURE \
@@ -175,7 +182,7 @@ index 59c4f9c..7e6a617 100755
  		CROSS_COMPILE="$CCACHE $KERNEL_COMPILER" \
  		$SRC_LOADADDR \
  		LOCALVERSION="-$LINUXFAMILY" \
-@@ -525,7 +526,7 @@ CUSTOM_KERNEL_CONFIG
+@@ -617,7 +618,7 @@ CUSTOM_KERNEL_CONFIG
  	#	make -C modules/gpu LICHEE_MOD_DIR=${SRC}/.tmp/gpu_modules_${LINUXFAMILY} LICHEE_KDIR=${kerneldir} CROSS_COMPILE=$toolchain/$KERNEL_COMPILER ARCH=$ARCHITECTURE
  	#fi
  
@@ -184,7 +191,7 @@ index 59c4f9c..7e6a617 100755
  		make -C bsp/modules/gpu LICHEE_TOOLCHAIN_PATH=$toolchain LICHEE_CROSS_COMPILER=$KERNEL_COMPILER LICHEE_PLATFORM=linux LICHEE_MOD_DIR=${SRC}/.tmp/gpu_modules_${LINUXFAMILY} LICHEE_KERN_DIR=${kerneldir} CROSS_COMPILE=$toolchain/$KERNEL_COMPILER ARCH=$ARCHITECTURE
  		make -C bsp/modules/gpu modules_install LICHEE_TOOLCHAIN_PATH=$toolchain LICHEE_CROSS_COMPILER=$KERNEL_COMPILER LICHEE_PLATFORM=linux LICHEE_MOD_DIR=${SRC}/.tmp/gpu_modules_${LINUXFAMILY} LICHEE_KERN_DIR=${kerneldir} CROSS_COMPILE=$toolchain/$KERNEL_COMPILER ARCH=$ARCHITECTURE
  	fi
-@@ -544,6 +545,7 @@ CUSTOM_KERNEL_CONFIG
+@@ -637,6 +638,7 @@ CUSTOM_KERNEL_CONFIG
  		ARCH=$ARCHITECTURE \
  		DEBFULLNAME="$MAINTAINER" \
  		DEBEMAIL="$MAINTAINERMAIL" \
@@ -192,7 +199,7 @@ index 59c4f9c..7e6a617 100755
  		CROSS_COMPILE="$CCACHE $KERNEL_COMPILER" 2>>$DEST/${LOG_SUBPATH}/compilation.log' \
  		${PROGRESS_LOG_TO_FILE:+' | tee -a $DEST/${LOG_SUBPATH}/compilation.log'} \
  		${OUTPUT_DIALOG:+' | dialog --backtitle "$backtitle" --progressbox "Creating kernel packages..." $TTY_Y $TTY_X'} \
-@@ -555,6 +557,18 @@ CUSTOM_KERNEL_CONFIG
+@@ -649,6 +651,18 @@ CUSTOM_KERNEL_CONFIG
  
  	rsync --remove-source-files -rq ./*.deb "${DEB_STORAGE}/" || exit_with_error "Failed moving kernel DEBs"
  
@@ -211,3 +218,41 @@ index 59c4f9c..7e6a617 100755
  	[[ $(type -t family_tweaks_kernel) == function ]] && family_tweaks_kernel
  
  	# store git hash to the file and create a change log
+diff --git a/scripts/general.sh b/scripts/general.sh
+index 14cfde9..81d27cf 100755
+--- a/scripts/general.sh
++++ b/scripts/general.sh
+@@ -1475,7 +1475,7 @@ prepare_host()
+ 	#
+ 	# NO_HOST_RELEASE_CHECK overrides the check for a supported host system
+ 	# Disable host OS check at your own risk. Any issues reported with unsupported releases will be closed without discussion
+-	if [[ -z $HOSTRELEASE || "focal jammy noble" != *"$HOSTRELEASE"* ]]; then
++	if [[ -z $HOSTRELEASE || "focal jammy noble trixie bookworm" != *"$HOSTRELEASE"* ]]; then
+ 		if [[ $NO_HOST_RELEASE_CHECK == yes ]]; then
+ 			display_alert "You are running on an unsupported system" "${HOSTRELEASE:-(unknown)}" "wrn"
+ 			display_alert "Do not report any errors, warnings or other issues encountered beyond this point" "" "wrn"
+@@ -1575,6 +1575,15 @@ prepare_host()
+ 			# download external Linaro compiler and missing special dependencies since they are needed for certain sources
+ 
+ 		case ${BOARDFAMILY} in
++			sun60iw2)
++			local toolchains=(
++				"gcc-linaro-7.4.1-2019.02-x86_64_arm-linux-gnueabi.tar.xz"
++				"gcc-linaro-7.4.1-2019.02-x86_64_aarch64-linux-gnu.tar.xz"
++				"gcc-arm-9.2-2019.12-x86_64-arm-none-linux-gnueabihf.tar.xz"
++				"gcc-arm-9.2-2019.12-x86_64-aarch64-none-linux-gnu.tar.xz"
++				"gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu.tar.xz"
++				)
++			;;
+ 			cix)
+ 			local toolchains=(
+ 				"arm-gnu-toolchain-12.3.rel1-x86_64-aarch64-none-linux-gnu.tar.xz"
+@@ -1799,7 +1808,7 @@ download_and_verify()
+ 	if [[ ! -f "${localdir}/${filename}.complete" ]]; then
+ 		if [[ ! `timeout 10 curl --head --fail --silent ${server}${remotedir}/${filename} 2>&1 >/dev/null` ]]; then
+ 			display_alert "downloading using http(s) network" "$filename"
+-			aria2c --download-result=hide --rpc-save-upload-metadata=false --console-log-level=error \
++			aria2c -x16 -s16 -k1M --download-result=hide --rpc-save-upload-metadata=false --console-log-level=error \
+ 			--dht-file-path="${SRC}"/cache/.aria2/dht.dat --disable-ipv6=true --summary-interval=0 --auto-file-renaming=false --dir="${localdir}" ${server}${remotedir}/${filename} $(webseed "${remotedir}/${filename}") -o "${filename}"
+ 			# mark complete
+ 			[[ $? -eq 0 ]] && touch "${localdir}/${filename}.complete" && echo ""
