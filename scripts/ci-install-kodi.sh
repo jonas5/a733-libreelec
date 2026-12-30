@@ -45,7 +45,7 @@ sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -o Acquire::Retries=3
     apt-get install -y --no-install-recommends \
-        kodi kodi-bin alsa-utils dbus libgbm1 libegl1 libgles2 \
+        kodi kodi-bin kodi-inputstream-adaptive alsa-utils dbus kbd libgbm1 libegl1 libgles2 \
         mesa-utils ca-certificates curl
     apt-get clean
 "
@@ -77,17 +77,15 @@ Conflicts=getty@tty1.service
 [Service]
 User=${BOARD_USER}
 Group=${BOARD_USER}
+SupplementaryGroups=video render input audio
 Type=simple
-TTYPath=/dev/tty1
-StandardInput=tty
+WorkingDirectory=/home/${BOARD_USER}
+Environment=HOME=/home/${BOARD_USER}
+StandardInput=null
 StandardOutput=journal
 StandardError=journal
-Environment=PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
-Environment=VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/powervr_mesa_icd.json
-Environment=MESA_LOADER_DRIVER_OVERRIDE=zink
-Environment=MESA_GLES_VERSION_OVERRIDE=3.0
-Environment=KODI_HOME=/home/${BOARD_USER}/.kodi
-ExecStart=/usr/bin/kodi-standalone --windowing=gbm
+ExecStartPre=+/usr/bin/chvt 1
+ExecStart=/usr/bin/kodi --standalone --windowing=gbm --audio-backend=alsa
 Restart=always
 RestartSec=3
 
