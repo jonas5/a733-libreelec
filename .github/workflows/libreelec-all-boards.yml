@@ -155,6 +155,11 @@ jobs:
             BUILD_MINIMAL=yes \
             BUILD_DESKTOP=no
 
+      - name: Install Kodi Standalone GUI & Auto-Launch (kodi.service)
+        env:
+          BOARD_USER: ${{ matrix.board.user }}
+        run: bash ./libreelec-overlay/scripts/ci-install-kodi.sh kernel-src libreelec-overlay/overlay
+
       - name: Apply Board & Kodi/LibreELEC Appliance Overlay
         working-directory: kernel-src
         env:
