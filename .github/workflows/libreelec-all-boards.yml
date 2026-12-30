@@ -25,7 +25,7 @@ on:
       kernel_ref:
         description: "Allwinner-A733-kernel branch (main = 6.18.y LTS, linux-7.4-wip = 7.4.y)"
         required: true
-        default: "main"
+        default: "linux-7.4-wip"
         type: choice
         options:
           - main
