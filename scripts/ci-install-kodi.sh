@@ -88,6 +88,7 @@ ExecStartPre=+/usr/bin/chvt 1
 ExecStart=/usr/bin/kodi --standalone --windowing=gbm --audio-backend=alsa
 Restart=always
 RestartSec=3
+TimeoutStopSec=2
 
 [Install]
 WantedBy=multi-user.target
