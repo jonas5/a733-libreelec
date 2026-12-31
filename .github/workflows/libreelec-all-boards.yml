@@ -137,7 +137,7 @@ jobs:
             sed -i "s/^REVISION=.*/REVISION=\"1.2.0\"/" orangepi-build/external/config/boards/orangepi4pro.conf || true
             grep -q "^MODULES_NEXT=" orangepi-build/external/config/boards/orangepi4pro.conf || echo "MODULES_NEXT=\"\"" >> orangepi-build/external/config/boards/orangepi4pro.conf
             sed -i "s/linux-sun60iw2-next-a733-7.3/linux-sun60iw2-next-a733/g" orangepi-build/external/config/sources/families/sun60iw2.conf || true
-            sed -i "s/KERNELBRANCH="branch:orange-pi-7.3-sun60iw2"/KERNELBRANCH="branch:orange-pi-7.4-sun60iw2"/g" orangepi-build/external/config/sources/families/sun60iw2.conf || true
+            # Keep upstream KERNELBRANCH unless orange-pi-7.4-sun60iw2 exists; config name matches next-a733
           fi
           rm -rf orangepi-build/external/patch/kernel/sun60iw2-next orangepi-build/external/patch/kernel/sun60iw2-next-bsp
           mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next orangepi-build/external/patch/kernel/sun60iw2-next-bsp
