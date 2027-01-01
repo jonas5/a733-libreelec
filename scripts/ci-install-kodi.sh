@@ -52,6 +52,26 @@ sudo chroot "${MNT}" /bin/bash -euo pipefail -c '
     apt-get clean
 ' _ "${KODI_PKGS}"
 
+# Install prebuilt stripped Cedar FFmpeg zero-copy binaries (no source code)
+if [[ -d "${OVERLAY_DIR}/opt/ffmpeg-cedar/lib" ]]; then
+    echo "[*] Installing prebuilt stripped Cedar FFmpeg zero-copy binaries..."
+    sudo mkdir -p "${MNT}/opt/ffmpeg-cedar/lib"
+    sudo cp -af "${OVERLAY_DIR}/opt/ffmpeg-cedar/lib/." "${MNT}/opt/ffmpeg-cedar/lib/"
+    sudo ln -sf libavcodec.so.61.19.101 "${MNT}/opt/ffmpeg-cedar/lib/libavcodec.so.61"
+    sudo ln -sf libavcodec.so.61.19.101 "${MNT}/opt/ffmpeg-cedar/lib/libavcodec.so"
+    sudo ln -sf libavfilter.so.10.5.100 "${MNT}/opt/ffmpeg-cedar/lib/libavfilter.so.10"
+    sudo ln -sf libavfilter.so.10.5.100 "${MNT}/opt/ffmpeg-cedar/lib/libavfilter.so"
+    sudo ln -sf libavformat.so.61.7.103 "${MNT}/opt/ffmpeg-cedar/lib/libavformat.so.61"
+    sudo ln -sf libavformat.so.61.7.103 "${MNT}/opt/ffmpeg-cedar/lib/libavformat.so"
+    sudo ln -sf libavutil.so.59.39.100 "${MNT}/opt/ffmpeg-cedar/lib/libavutil.so.59"
+    sudo ln -sf libavutil.so.59.39.100 "${MNT}/opt/ffmpeg-cedar/lib/libavutil.so"
+    sudo ln -sf libswresample.so.5.3.100 "${MNT}/opt/ffmpeg-cedar/lib/libswresample.so.5"
+    sudo ln -sf libswresample.so.5.3.100 "${MNT}/opt/ffmpeg-cedar/lib/libswresample.so"
+    sudo ln -sf libswscale.so.8.3.100 "${MNT}/opt/ffmpeg-cedar/lib/libswscale.so.8"
+    sudo ln -sf libswscale.so.8.3.100 "${MNT}/opt/ffmpeg-cedar/lib/libswscale.so"
+    sudo chroot "${MNT}" /sbin/ldconfig /opt/ffmpeg-cedar/lib 2>/dev/null || true
+fi
+
 # Copy Kodi advancedsettings.xml & PowerVR/a733-config overlays
 if [[ -f "${OVERLAY_DIR}/etc/kodi/advancedsettings.xml" ]]; then
     sudo mkdir -p "${MNT}/etc/skel/.kodi/userdata" "${MNT}/home/${BOARD_USER}/.kodi/userdata" "${MNT}/root/.kodi/userdata"
@@ -59,6 +79,21 @@ if [[ -f "${OVERLAY_DIR}/etc/kodi/advancedsettings.xml" ]]; then
     sudo cp -f "${OVERLAY_DIR}/etc/kodi/advancedsettings.xml" "${MNT}/home/${BOARD_USER}/.kodi/userdata/"
     sudo cp -f "${OVERLAY_DIR}/etc/kodi/advancedsettings.xml" "${MNT}/root/.kodi/userdata/"
 fi
+
+# Seed Kodi Direct-to-Plane DRM_PRIME defaults (plane[96], bypass EGL NV12)
+for gdir in "${MNT}/etc/skel/.kodi/userdata" "${MNT}/home/${BOARD_USER}/.kodi/userdata" "${MNT}/root/.kodi/userdata"; do
+    sudo mkdir -p "${gdir}"
+    if [[ ! -f "${gdir}/guisettings.xml" ]]; then
+        sudo tee "${gdir}/guisettings.xml" >/dev/null << "GUI_EOF"
+<settings version="2">
+    <setting id="videoplayer.useprimedecoder">true</setting>
+    <setting id="videoplayer.useprimedecoderforhw" default="true">true</setting>
+    <setting id="videoplayer.useprimerenderer">0</setting>
+    <setting id="videoplayer.rendermethod" default="true">0</setting>
+</settings>
+GUI_EOF
+    fi
+done
 
 # Ensure board user has DRM/input/audio/tty permissions
 sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
@@ -83,6 +118,7 @@ SupplementaryGroups=video render input audio
 Type=simple
 WorkingDirectory=/home/${BOARD_USER}
 Environment=HOME=/home/${BOARD_USER}
+Environment=LD_LIBRARY_PATH=/opt/ffmpeg-cedar/lib
 StandardInput=null
 StandardOutput=journal
 StandardError=journal
