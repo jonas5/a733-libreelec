@@ -17,10 +17,10 @@ fi
 
 # Expand raw image so Kodi + deps + Cedar FFmpeg binaries fit comfortably
 echo "[*] Expanding ${IMG} by +1536M for Kodi & Cedar zero-copy libs..."
-truncate -s +1536M "${IMG}"
-if command -v sgdisk >/dev/null 2>&1; then sgdisk -e "${IMG}" >/dev/null 2>&1 || true; fi
-PART_NUM=$(parted -ms "${IMG}" print | awk -F: 'END {print $1}')
-parted -s "${IMG}" resizepart "${PART_NUM}" 100% || true
+sudo truncate -s +1536M "${IMG}"
+if command -v sgdisk >/dev/null 2>&1; then sudo sgdisk -e "${IMG}" >/dev/null 2>&1 || true; fi
+PART_NUM=$(sudo parted -ms "${IMG}" print | awk -F: 'END {print $1}')
+sudo parted -s "${IMG}" resizepart "${PART_NUM}" 100% || true
 LOOP=$(sudo losetup --show -fP "${IMG}")
 MNT="/mnt/ci_kodi_overlay"
 cleanup() {
