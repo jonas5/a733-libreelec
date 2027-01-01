@@ -41,20 +41,16 @@ if [[ -f "${OVERLAY_DIR}/etc/apt/preferences.d/99-no-debian-kernel.pref" ]]; the
 fi
 
 echo "[*] Installing Kodi standalone appliance packages inside chroot..."
-sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
+KODI_PKGS="kodi kodi-bin kodi-inputstream-adaptive alsa-utils dbus kbd libgbm1 libegl1 libgles2 mesa-utils ca-certificates curl"
+sudo chroot "${MNT}" /bin/bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -o Acquire::Retries=3
-    KODI_PKGS="kodi kodi-bin kodi-inputstream-adaptive alsa-utils dbus kbd libgbm1 libegl1 libgles2 mesa-utils ca-certificates curl"
-    if ! apt-get install -y --no-install-recommends ${KODI_PKGS}; then
+    if ! apt-get install -y --no-install-recommends $1; then
         echo "[*] Retrying Kodi install aligning trixie-backports pipewire/xkbcommon versions..."
-        apt-get install -y --no-install-recommends \
-            ${KODI_PKGS} \
-            libpipewire-0.3-0t64/trixie-backports libspa-0.2-modules/trixie-backports \
-            libxkbcommon0/trixie-backports libxkbcommon-x11-0/trixie-backports \
-        || apt-get install -y --no-install-recommends --allow-downgrades -t trixie ${KODI_PKGS}
+        apt-get install -y --no-install-recommends $1             libpipewire-0.3-0t64/trixie-backports libspa-0.2-modules/trixie-backports             libxkbcommon0/trixie-backports libxkbcommon-x11-0/trixie-backports         || apt-get install -y --no-install-recommends --allow-downgrades -t trixie $1
     fi
     apt-get clean
-"
+' _ "${KODI_PKGS}"
 
 # Copy Kodi advancedsettings.xml & PowerVR/a733-config overlays
 if [[ -f "${OVERLAY_DIR}/etc/kodi/advancedsettings.xml" ]]; then
