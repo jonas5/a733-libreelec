@@ -44,9 +44,15 @@ echo "[*] Installing Kodi standalone appliance packages inside chroot..."
 sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -o Acquire::Retries=3
-    apt-get install -y --no-install-recommends \
-        kodi kodi-bin kodi-inputstream-adaptive alsa-utils dbus kbd libgbm1 libegl1 libgles2 \
-        mesa-utils ca-certificates curl
+    KODI_PKGS="kodi kodi-bin kodi-inputstream-adaptive alsa-utils dbus kbd libgbm1 libegl1 libgles2 mesa-utils ca-certificates curl"
+    if ! apt-get install -y --no-install-recommends ${KODI_PKGS}; then
+        echo "[*] Retrying Kodi install aligning trixie-backports pipewire/xkbcommon versions..."
+        apt-get install -y --no-install-recommends \
+            ${KODI_PKGS} \
+            libpipewire-0.3-0t64/trixie-backports libspa-0.2-modules/trixie-backports \
+            libxkbcommon0/trixie-backports libxkbcommon-x11-0/trixie-backports \
+        || apt-get install -y --no-install-recommends --allow-downgrades -t trixie ${KODI_PKGS}
+    fi
     apt-get clean
 "
 
