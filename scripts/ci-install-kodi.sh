@@ -106,6 +106,13 @@ GUI_EOF
     fi
 done
 
+# Use board-specific boot.png as Kodi startup splash (e.g. official Banana Pi logo on BPI-M8)
+if [[ -n "${BOARD_DIR:-}" && -f "${KERNEL_SRC}/boards/${BOARD_DIR}/boot.png" ]]; then
+    sudo mkdir -p "${MNT}/usr/share/kodi/media"
+    sudo cp -f "${KERNEL_SRC}/boards/${BOARD_DIR}/boot.png" "${MNT}/usr/share/kodi/media/splash.png"
+    sudo cp -f "${KERNEL_SRC}/boards/${BOARD_DIR}/boot.png" "${MNT}/boot/boot.png"
+fi
+
 # Ensure board user has DRM/input/audio/tty permissions
 sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
     if id \"${BOARD_USER}\" >/dev/null 2>&1; then

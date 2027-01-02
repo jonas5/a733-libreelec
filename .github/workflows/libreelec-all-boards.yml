@@ -166,6 +166,7 @@ jobs:
 
       - name: Install Kodi Standalone GUI & Auto-Launch (kodi.service)
         env:
+          BOARD_DIR: ${{ matrix.board.dir }}
           BOARD_USER: ${{ matrix.board.user }}
         run: bash ./libreelec-overlay/scripts/ci-install-kodi.sh kernel-src libreelec-overlay/overlay
 
