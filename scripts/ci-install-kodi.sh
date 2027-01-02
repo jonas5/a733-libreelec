@@ -79,6 +79,9 @@ if [[ -d "${OVERLAY_DIR}/opt/ffmpeg-cedar/lib" ]]; then
     sudo ln -sf libswscale.so.8.3.100 "${MNT}/opt/ffmpeg-cedar/lib/libswscale.so"
     sudo chroot "${MNT}" /sbin/ldconfig /opt/ffmpeg-cedar/lib 2>/dev/null || true
 fi
+if [[ -f "${OVERLAY_DIR}/etc/cedarc.conf" ]]; then
+    sudo cp -f "${OVERLAY_DIR}/etc/cedarc.conf" "${MNT}/etc/cedarc.conf"
+fi
 
 # Copy Kodi advancedsettings.xml & PowerVR/a733-config overlays
 if [[ -f "${OVERLAY_DIR}/etc/kodi/advancedsettings.xml" ]]; then
