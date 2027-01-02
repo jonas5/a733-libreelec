@@ -115,7 +115,7 @@ sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
 sudo tee "${MNT}/etc/systemd/system/kodi.service" >/dev/null << SVC_EOF
 [Unit]
 Description=Kodi Standalone Media Center (GBM/DRM-KMS)
-After=systemd-user-sessions.service network.target sound.target powervr-load.service
+After=systemd-user-sessions.service network.target sound.target powervr-load.service plymouth-quit.service
 Wants=network-online.target
 Conflicts=getty@tty1.service
 
@@ -130,6 +130,8 @@ Environment=LD_LIBRARY_PATH=/opt/ffmpeg-cedar/lib
 StandardInput=null
 StandardOutput=journal
 StandardError=journal
+ExecStartPre=-/bin/touch /run/bootsplash-stop
+ExecStartPre=-/bin/systemctl --no-block stop plymouth-bootsplash.service
 ExecStartPre=+/usr/bin/chvt 1
 ExecStart=/usr/bin/kodi --standalone --windowing=gbm --audio-backend=alsa
 Restart=always
@@ -142,6 +144,7 @@ SVC_EOF
 
 sudo chroot "${MNT}" /bin/bash -euo pipefail -c "
     systemctl disable getty@tty1.service 2>/dev/null || true
+    ln -sf /dev/null /etc/systemd/system/getty@tty1.service
     systemctl enable kodi.service
 "
 
